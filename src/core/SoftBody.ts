@@ -1,5 +1,6 @@
 import type { Shape } from '../geom/shapes'
 import { polygonArea } from './AreaConstraint'
+import type { ParticlePool } from './ParticlePool'
 import { makeCluster, type Cluster } from './ShapeMatcher'
 
 export interface SoftBodyOptions {
@@ -22,21 +23,34 @@ let nextId = 1
 /**
  * A soft body: N point masses plus a stored rest shape. There are no springs —
  * all restoring behaviour comes from shape matching against `rest`.
+ *
+ * Particle state lives in the world's ParticlePool, not here. `x`, `v`, `mass`
+ * and `invMass` are subarray VIEWS into that pool, indexed locally (0..n−1), so
+ * everything body-local reads exactly as it did when bodies owned their arrays.
+ * Constraints that span two bodies use `base + local` to address the pool
+ * directly. Views must be refreshed whenever the pool reallocates.
  */
 export class SoftBody {
   readonly id = nextId++
   readonly n: number
   readonly color: number
 
-  /** current positions, flat xy */
-  readonly x: Float64Array
+  /** current positions, flat xy — a view into the pool, local indexing */
+  x!: Float64Array
   /** positions at the start of the current substep (for velocity update + friction) */
-  readonly prev: Float64Array
-  readonly v: Float64Array
-  readonly invMass: Float64Array
-  readonly mass: Float64Array
-  /** rest positions, flat xy — the reference the body always wants to return to */
+  prev!: Float64Array
+  v!: Float64Array
+  invMass!: Float64Array
+  mass!: Float64Array
+
+  /** rest positions, flat xy — body-owned; the reference it always returns to */
   readonly rest: Float64Array
+  /** rest mass per particle — body-owned, copied into the pool on bind */
+  readonly restMass: Float64Array
+
+  /** the pool backing this body, and the index of its first particle */
+  pool: ParticlePool | null = null
+  base = 0
 
   readonly outline: Int32Array
   readonly tris: Uint32Array
@@ -60,12 +74,8 @@ export class SoftBody {
     const density = opts.density ?? 1
     this.color = opts.color ?? 0x6ea8ff
     this.n = shape.points.length / 2
-    this.x = Float64Array.from(shape.points)
     this.rest = Float64Array.from(shape.points)
-    this.prev = Float64Array.from(shape.points)
-    this.v = new Float64Array(this.n * 2)
-    this.mass = new Float64Array(this.n)
-    this.invMass = new Float64Array(this.n)
+    this.restMass = new Float64Array(this.n)
     this.goal = new Float64Array(this.n * 2)
     this.goalW = new Float64Array(this.n)
     this.pinned = new Uint8Array(this.n)
@@ -83,20 +93,70 @@ export class SoftBody {
         (this.rest[b * 2 + 1] - this.rest[a * 2 + 1]) * (this.rest[c * 2] - this.rest[a * 2]),
       ) * 0.5
       const m = (area * density) / 3
-      this.mass[a] += m
-      this.mass[b] += m
-      this.mass[c] += m
+      this.restMass[a] += m
+      this.restMass[b] += m
+      this.restMass[c] += m
     }
     const floor = (this.restArea * density) / (this.n * 100)
     for (let i = 0; i < this.n; i++) {
-      if (this.mass[i] < floor) this.mass[i] = floor
-      this.invMass[i] = 1 / this.mass[i]
+      if (this.restMass[i] < floor) this.restMass[i] = floor
     }
 
     this.clusterFraction = opts.clusterFraction ?? 0
     this.clusterOverlap = opts.clusterOverlap ?? 0.5
     this.rebuildClusters(this.clusterFraction, this.clusterOverlap)
+  }
+
+  // ---------------------------------------------------------------- pool binding
+
+  /**
+   * Attach to a pool at `base` and initialise the particle state from the rest
+   * shape. The world calls this once, when the body is added.
+   */
+  bindTo(pool: ParticlePool, base: number): void {
+    this.pool = pool
+    this.base = base
+    this.refreshViews()
+    this.x.set(this.rest)
+    this.prev.set(this.rest)
+    this.v.fill(0)
+    this.writeMassToPool()
     this.updateAABB()
+  }
+
+  /** Point at a new range without touching the data (used when the pool is compacted). */
+  rebase(base: number): void {
+    this.base = base
+    this.refreshViews()
+  }
+
+  /**
+   * Re-create the subarray views. Required after the pool reallocates, because
+   * the old views still alias the old, discarded buffers.
+   */
+  refreshViews(): void {
+    const p = this.pool
+    if (!p) return
+    const b = this.base
+    const n = this.n
+    this.x = p.x.subarray(b * 2, (b + n) * 2)
+    this.prev = p.prev.subarray(b * 2, (b + n) * 2)
+    this.v = p.v.subarray(b * 2, (b + n) * 2)
+    this.mass = p.mass.subarray(b, b + n)
+    this.invMass = p.invMass.subarray(b, b + n)
+  }
+
+  /** Flat pool index of a local particle — how constraints address this body. */
+  particle(local: number): number {
+    return this.base + local
+  }
+
+  /** Copy the body-owned rest masses into the pool and derive inverse masses. */
+  writeMassToPool(): void {
+    this.mass.set(this.restMass)
+    for (let i = 0; i < this.n; i++) {
+      this.invMass[i] = this.pinned[i] ? 0 : 1 / this.mass[i]
+    }
   }
 
   /**
@@ -122,7 +182,7 @@ export class SoftBody {
 
     const all = Array.from({ length: this.n }, (_, i) => i)
     if (fraction <= 0) {
-      this.clusters.push(makeCluster(all, this.rest, this.mass))
+      this.clusters.push(makeCluster(all, this.rest, this.restMass))
       return
     }
 
@@ -136,7 +196,7 @@ export class SoftBody {
     const nx = Math.max(1, Math.ceil((maxX - minX) / cell))
     const ny = Math.max(1, Math.ceil((maxY - minY) / cell))
     if (nx * ny <= 1) {
-      this.clusters.push(makeCluster(all, this.rest, this.mass))
+      this.clusters.push(makeCluster(all, this.rest, this.restMass))
       return
     }
 
@@ -167,7 +227,7 @@ export class SoftBody {
     }
 
     if (members.length === 0) {
-      this.clusters.push(makeCluster(all, this.rest, this.mass))
+      this.clusters.push(makeCluster(all, this.rest, this.restMass))
       return
     }
 
@@ -182,7 +242,7 @@ export class SoftBody {
       members[best].push(i)
     }
 
-    for (const idx of members) this.clusters.push(makeCluster(idx, this.rest, this.mass))
+    for (const idx of members) this.clusters.push(makeCluster(idx, this.rest, this.restMass))
   }
 
   /** True when the points are (near) collinear — such a set has no stable 2D fit. */

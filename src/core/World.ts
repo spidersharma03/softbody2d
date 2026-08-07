@@ -5,6 +5,8 @@ import {
 } from '../collision/NarrowPhase'
 import { solveContactPositions, solveContactVelocities } from '../collision/ContactSolver'
 import { solveArea } from './AreaConstraint'
+import { DistanceKind, DistanceSet, type DistanceOptions } from './constraints/DistanceSet'
+import { ParticlePool } from './ParticlePool'
 import { matchCluster } from './ShapeMatcher'
 import type { SoftBody } from './SoftBody'
 
@@ -42,6 +44,11 @@ export interface Grab {
 
 export class World {
   readonly bodies: SoftBody[] = []
+
+  /** every particle in the world, contiguously — bodies hold views into this */
+  readonly particles = new ParticlePool()
+  /** distance constraints; they may span two bodies, which is what makes joints work */
+  readonly distance = new DistanceSet()
   bounds: Bounds = { minX: -10, maxX: 10, minY: 0, maxY: 14 }
 
   params: WorldParams = {
@@ -60,6 +67,13 @@ export class World {
 
   grab: Grab | null = null
 
+  /**
+   * Diagnostics for the safety guards. `clamped` counts particle-substeps where
+   * the CFL speed limit engaged — it is the one operation in the step that is not
+   * momentum conserving, so a non-zero value explains centre-of-mass drift.
+   */
+  readonly stats = { clamped: 0 }
+
   // --- flattened triangle soup, rebuilt whenever the body set changes ---
   private triCount = 0
   private triBody = new Int32Array(0)
@@ -69,10 +83,10 @@ export class World {
   private topologyDirty = true
 
   // --- contact pool: contacts are recycled every substep, never reallocated ---
-  private pool: Contact[] = []
+  private contactPool: Contact[] = []
   private contactCount = 0
   /** live contact list — read `contactTotal` entries; the array itself is reused */
-  get contacts(): readonly Contact[] { return this.pool }
+  get contacts(): readonly Contact[] { return this.contactPool }
   get contactTotal(): number { return this.contactCount }
 
   private mtv = { nx: 0, ny: 0, depth: 0 }
@@ -81,23 +95,81 @@ export class World {
   private TB = new Float64Array(6)
 
   add(body: SoftBody): SoftBody {
+    // alloc first: it may reallocate the pool, which invalidates every existing view.
+    const base = this.particles.alloc(body.n)
     this.bodies.push(body)
+    body.bindTo(this.particles, base)
+    this.refreshViews()
     this.topologyDirty = true
     return body
   }
 
   remove(body: SoftBody): void {
     const i = this.bodies.indexOf(body)
-    if (i >= 0) {
-      this.bodies.splice(i, 1)
-      this.topologyDirty = true
-    }
+    if (i < 0) return
+    this.bodies.splice(i, 1)
+    this.distance.removeForBody(body.id)
+    this.rebuildParticles()
+    this.topologyDirty = true
   }
 
   clear(): void {
     this.bodies.length = 0
+    this.distance.clear()
+    this.particles.clear()
     this.topologyDirty = true
     this.grab = null
+  }
+
+  private refreshViews(): void {
+    for (const b of this.bodies) b.refreshViews()
+  }
+
+  /**
+   * Compact the pool after a removal. Particle state is snapshotted, the pool is
+   * re-laid-out, and every constraint is re-resolved against the new indices —
+   * constraints whose body is gone are dropped.
+   */
+  private rebuildParticles(): void {
+    const snaps = this.bodies.map(b => ({ x: Float64Array.from(b.x), v: Float64Array.from(b.v) }))
+    this.particles.clear()
+    for (const b of this.bodies) b.rebase(this.particles.alloc(b.n))
+    this.refreshViews()
+    this.bodies.forEach((b, i) => {
+      b.x.set(snaps[i].x)
+      b.prev.set(snaps[i].x)
+      b.v.set(snaps[i].v)
+      b.writeMassToPool()
+    })
+    const byId = new Map(this.bodies.map(b => [b.id, b]))
+    this.distance.rebind((bodyId, local) => {
+      const b = byId.get(bodyId)
+      return b ? b.particle(local) : -1
+    })
+  }
+
+  // ------------------------------------------------------------------ constraints
+
+  /**
+   * Connect two particles with a distance constraint. The two may belong to
+   * different bodies — that is a joint — or to the same body, which stiffens it.
+   * Rest length defaults to their current separation, so calling this never
+   * jolts the scene.
+   */
+  addDistance(a: SoftBody, la: number, b: SoftBody, lb: number, opts: DistanceOptions = {}): number {
+    const ga = a.particle(la)
+    const gb = b.particle(lb)
+    const x = this.particles.x
+    const rest = opts.rest ?? Math.hypot(x[ga * 2] - x[gb * 2], x[ga * 2 + 1] - x[gb * 2 + 1])
+    return this.distance.add(
+      a.id, la, ga, b.id, lb, gb,
+      rest, opts.compliance ?? 0, opts.kind ?? DistanceKind.Equality,
+    )
+  }
+
+  /** Weld two particles together — a distance constraint with zero rest length. */
+  addPin(a: SoftBody, la: number, b: SoftBody, lb: number, compliance = 0): number {
+    return this.addDistance(a, la, b, lb, { rest: 0, compliance })
   }
 
   markTopologyDirty(): void {
@@ -180,8 +252,8 @@ export class World {
   }
 
   private nextContact(): Contact {
-    if (this.contactCount === this.pool.length) this.pool.push(makeContact())
-    const c = this.pool[this.contactCount++]
+    if (this.contactCount === this.contactPool.length) this.contactPool.push(makeContact())
+    const c = this.contactPool[this.contactCount++]
     c.lambdaN = 0
     c.restSep = 0
     return c
@@ -367,6 +439,7 @@ export class World {
     const alpha = Math.min(0.9999, Math.max(0, p.alpha))
     const alphaSub = 1 - Math.pow(1 - alpha, 1 / projections)
 
+    this.stats.clamped = 0
     this.broadPhase()
 
     // Both limits are tied to the broad-phase cell size, which tracks triangle size.
@@ -395,14 +468,20 @@ export class World {
 
       this.narrowPhase()
 
+      // XPBD multipliers accumulate within a substep and start fresh in the next.
+      this.distance.reset()
+
       for (let it = 0; it < iterations; it++) {
         this.shapeMatch(alphaSub)
+        // Structural constraints come after shape matching, so a joint is not
+        // immediately torn apart by each body pulling toward its own rest pose.
+        this.distance.solve(this.particles, h)
         for (const b of this.bodies) {
           solveArea(b.x, b.invMass, b.outline, b.restArea, p.areaStiffness, p.pressure)
         }
         this.solveGrab()
         // Contacts last: they must win over shape matching.
-        solveContactPositions(this.bodies, this.pool, this.contactCount, maxCorrection)
+        solveContactPositions(this.bodies, this.contactPool, this.contactCount, maxCorrection)
       }
 
       const invH = 1 / h
@@ -422,13 +501,14 @@ export class World {
             const s = maxSpeed / speed
             vx *= s
             vy *= s
+            this.stats.clamped++
           }
           b.v[i * 2] = vx
           b.v[i * 2 + 1] = vy
         }
       }
 
-      solveContactVelocities(this.bodies, this.pool, this.contactCount, p.restitution, p.friction, h)
+      solveContactVelocities(this.bodies, this.contactPool, this.contactCount, p.restitution, p.friction, h)
     }
 
     this.enforceBounds()

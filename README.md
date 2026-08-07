@@ -13,8 +13,9 @@ npm run build    # typecheck + production bundle
 
 ## Controls
 
-**Drag** pulls a particle · **Shift+click** pins/unpins one · **Space** pauses ·
-**.** steps one frame · **r** resets.
+**Drag** pulls a particle · **Shift+click** pins/unpins one · **Alt+click** two
+particles to join them with a distance constraint · **Space** pauses · **.** steps
+one frame · **r** resets. The *Chain* and *Bridge* buttons build jointed scenes.
 
 The panel exposes the stiffness knobs (α, β, cluster size), the area constraint,
 contact parameters, the solver's substep/iteration counts, and debug overlays for
@@ -73,11 +74,40 @@ body however far it bends, and each one is always convex.
   contacts win over shape matching, then restitution and Coulomb friction impulses
   at the velocity level.
 
+### Constraints
+
+Shape matching holds a body to its own remembered shape and has nothing to say
+about two bodies that should stay attached, so there is a separate constraint
+system alongside it. A constraint supplies a scalar `C(x)` that should be zero
+and its gradient per particle; the solver shares one XPBD projection:
+
+```
+α̃  = compliance / h²
+Δλ = (−C − α̃·λ) / (Σ wᵢ|∇ᵢC|² + α̃)
+Δxᵢ = wᵢ · ∇ᵢC · Δλ
+```
+
+Compliance is inverse stiffness in m/N, so a material behaves the same at any
+substep or iteration count — with raw PBD stiffness, moving the substeps slider
+silently changes the material. Compliance 0 reduces exactly to PBD, and for a
+distance constraint the whole thing collapses to the classic Verlet formula.
+
+`DistanceSet` is the first type: equality (a rigid link, or a pin at rest 0) plus
+max and min inequality kinds for rope limits and spacers. Constraints may span
+two bodies, which is what makes joints work. Bend, shear, and stretch constraints
+slot in as new typed sets — see `src/core/constraints/Constraint.ts` for the
+recipe and the `Σ ∇ᵢC = 0` invariant that catches sign errors.
+
+Particles live in one contiguous `ParticlePool`; each body holds subarray views
+with local indexing, so body-local code is unchanged while a constraint is just a
+pair of flat integers.
+
 ### Loop
 
 ```
 per frame:   broad phase
-per substep: predict → narrow phase → k×(shape match, area, grab, contacts)
+per substep: predict → narrow phase
+             → k×(shape match, distance constraints, area, grab, contacts)
              → v = Δx/h → restitution + friction
 ```
 
@@ -95,6 +125,10 @@ rather than hiding them.
   out through the *nearest* edge, which for a deeply penetrating particle can be the
   wrong way out. A thin strip crushed to a fraction of its length stays finite and
   contained but reaches high transient speeds. Ordinary folding is fine.
+- **The speed clamp is the only non-conserving step.** Every position solve —
+  shape matching, area, distance constraints, contacts — conserves the centre of
+  mass exactly. The CFL clamp does not, by design. `world.stats.clamped` reports
+  when it engages; it stays at zero in ordinary scenes, and the tests assert that.
 - **Contact corrections are capped** at roughly two triangle widths per projection,
   and particle speed is capped at one broad-phase cell per substep. Wall contacts are
   deliberately exempt from the correction cap — a plane normal is never ambiguous, so
@@ -103,7 +137,8 @@ rather than hiding them.
 ## Layout
 
 ```
-src/core/       SoftBody, World (the XPBD loop), ShapeMatcher, AreaConstraint
+src/core/       SoftBody, World (the XPBD loop), ShapeMatcher, AreaConstraint,
+                ParticlePool, constraints/ (framework + DistanceSet)
 src/collision/  BroadPhase, NarrowPhase, ContactSolver
 src/geom/       triangulation, shape builders
 src/render/     three.js renderer, debug overlays

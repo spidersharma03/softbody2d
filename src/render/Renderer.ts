@@ -24,6 +24,9 @@ export class Renderer {
 
   private root = new THREE.Group()
   private walls: THREE.LineSegments
+  private links: THREE.LineSegments
+  private linkCap = 0
+  private pending: THREE.Points
   private padding = 0.4
 
   constructor(canvas: HTMLCanvasElement, private world: World) {
@@ -43,6 +46,69 @@ export class Renderer {
     )
     this.scene.add(this.walls)
     this.updateWalls(world.bounds)
+
+    // Joints are always drawn: a constraint you cannot see is impossible to reason
+    // about when a scene misbehaves.
+    this.links = new THREE.LineSegments(
+      Renderer.lineGeom(0),
+      new THREE.LineBasicMaterial({ color: 0xffcc55 }),
+    )
+    this.links.position.z = 0.03
+    this.scene.add(this.links)
+
+    this.pending = new THREE.Points(
+      Renderer.lineGeom(1),
+      new THREE.PointsMaterial({ color: 0xffcc55, size: 11, sizeAttenuation: false }),
+    )
+    this.pending.position.z = 0.04
+    this.pending.visible = false
+    this.scene.add(this.pending)
+  }
+
+  private static lineGeom(vertexCount: number): THREE.BufferGeometry {
+    const g = new THREE.BufferGeometry()
+    g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(Math.max(1, vertexCount) * 3), 3))
+    return g
+  }
+
+  /** Highlight the particle waiting to be linked, or hide the marker. */
+  setPendingLink(x: number, y: number): void
+  setPendingLink(x: null): void
+  setPendingLink(x: number | null, y = 0): void {
+    if (x === null) {
+      this.pending.visible = false
+      return
+    }
+    const attr = this.pending.geometry.getAttribute('position') as THREE.BufferAttribute
+    attr.setXYZ(0, x, y, 0)
+    attr.needsUpdate = true
+    this.pending.visible = true
+  }
+
+  private updateLinks(): void {
+    const d = this.world.distance
+    let need = 0
+    d.forEachLive(() => { need += 2 })
+
+    if (need > this.linkCap) {
+      this.linkCap = Math.max(need, this.linkCap * 2, 32)
+      this.links.geometry.dispose()
+      this.links.geometry = Renderer.lineGeom(this.linkCap)
+    }
+    if (need === 0) {
+      this.links.geometry.setDrawRange(0, 0)
+      return
+    }
+
+    const attr = this.links.geometry.getAttribute('position') as THREE.BufferAttribute
+    const px = this.world.particles.x
+    let v = 0
+    d.forEachLive((ia, ib) => {
+      attr.setXYZ(v++, px[ia * 2], px[ia * 2 + 1], 0)
+      attr.setXYZ(v++, px[ib * 2], px[ib * 2 + 1], 0)
+    })
+    attr.needsUpdate = true
+    this.links.geometry.setDrawRange(0, v)
   }
 
   private updateWalls(b: Bounds): void {
@@ -122,6 +188,7 @@ export class Renderer {
       view.mesh.geometry.getAttribute('position').needsUpdate = true
       view.outline.geometry.getAttribute('position').needsUpdate = true
     }
+    this.updateLinks()
   }
 
   resize(width: number, height: number): void {

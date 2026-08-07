@@ -10,6 +10,7 @@ import { blob, box, disk, regular } from '../geom/shapes'
 import { earClip, signedArea } from '../geom/triangulate'
 import { pointInTriangle, triTriSAT } from '../collision/NarrowPhase'
 import { BroadPhase } from '../collision/BroadPhase'
+import { DistanceKind } from '../core/constraints/DistanceSet'
 import { makeCluster, matchCluster } from '../core/ShapeMatcher'
 
 let failures = 0
@@ -456,6 +457,219 @@ section('mouse grab')
   const com = { x: 0, y: 0 }
   body.centreOfMass(com)
   ok('the whole body is dragged along', com.x > 2 && com.y > 6, `com (${com.x.toFixed(2)}, ${com.y.toFixed(2)})`)
+}
+
+section('particle pool')
+{
+  const world = new World()
+  const a = world.add(new SoftBody(disk(-2, 5, 1, 12)))
+  const b = world.add(new SoftBody(disk(2, 5, 1, 12)))
+
+  ok('bodies get disjoint ranges', a.base + a.n <= b.base || b.base + b.n <= a.base,
+     `a[${a.base},${a.base + a.n}) b[${b.base},${b.base + b.n})`)
+  ok('pool holds every particle', world.particles.count === a.n + b.n)
+
+  // The body view must alias pool memory, not copy it.
+  b.x[4] = 123.5
+  ok('body views alias the pool', world.particles.x[b.particle(2) * 2] === 123.5)
+  world.particles.x[b.particle(2) * 2] = 7.25
+  ok('… and the aliasing works both ways', b.x[4] === 7.25)
+
+  // Adding many bodies forces the pool to grow and reallocate.
+  const before = world.particles.version
+  for (let i = 0; i < 40; i++) world.add(new SoftBody(disk(0, 5, 0.5, 12)))
+  ok('the pool reallocated during growth', world.particles.version > before)
+  a.x[0] = -99
+  ok('views survive a reallocation', world.particles.x[a.particle(0) * 2] === -99)
+}
+
+section('distance constraint')
+{
+  // Momentum: the two gradients are equal and opposite, so a constraint acting
+  // on two free bodies must not move their combined centre of mass — and neither
+  // must shape matching or the area constraint. The whole position solve is
+  // exactly conservative, so this should hold to machine precision.
+  //
+  // The one exception is the CFL speed clamp, which is not momentum conserving by
+  // design. `stats.clamped` is asserted to be zero so this test proves the solver
+  // is conservative rather than merely that this scenario stayed gentle.
+  {
+    const world = new World()
+    world.params.gravity = 0
+    world.params.damping = 0
+    world.bounds = { minX: -50, maxX: 50, minY: -50, maxY: 50 }
+    const a = world.add(new SoftBody(disk(-3, 5, 1, 16)))
+    const b = world.add(new SoftBody(disk(3, 5, 1, 16)))
+    world.addDistance(a, 1, b, 1, { rest: 5 })
+
+    const com = () => {
+      let mx = 0, my = 0, m = 0
+      for (const body of [a, b]) {
+        for (let i = 0; i < body.n; i++) {
+          mx += body.x[i * 2] * body.mass[i]
+          my += body.x[i * 2 + 1] * body.mass[i]
+          m += body.mass[i]
+        }
+      }
+      return { x: mx / m, y: my / m }
+    }
+    const gap = () => Math.hypot(a.x[1 * 2] - b.x[1 * 2], a.x[1 * 2 + 1] - b.x[1 * 2 + 1])
+
+    const before = com()
+    const gap0 = gap()
+    let clamped = 0
+    for (let s = 0; s < 120; s++) { world.step(1 / 60); clamped += world.stats.clamped }
+    const after = com()
+    const drift = Math.hypot(after.x - before.x, after.y - before.y)
+
+    ok('the speed clamp never engaged (conservative regime)', clamped === 0, `${clamped} clamp events`)
+    ok('the position solve conserves the centre of mass', drift < 1e-9, `drift ${drift.toExponential(2)}`)
+    ok('the constraint pulled the bodies together', gap() < gap0 - 0.3, `${gap0.toFixed(2)} → ${gap().toFixed(2)}`)
+    close('… and settled at the rest length', gap(), 5, 0.1)
+  }
+
+  // The clamp is a safety net, not part of normal operation: it must not fire in
+  // an ordinary scene, or momentum would be quietly leaking all the time.
+  {
+    const world = new World()
+    world.params.gravity = 12
+    const bodies = [
+      world.add(new SoftBody(disk(-4.5, 3.0, 1.3, 22))),
+      world.add(new SoftBody(blob(0, 4.0, 1.5, 26, 0.24, 1.1))),
+      world.add(new SoftBody(box(4.2, 3.0, 2.4, 1.6, 5, 4))),
+    ]
+    let clamped = 0
+    for (let s = 0; s < 600; s++) { world.step(1 / 60); clamped += world.stats.clamped }
+    ok('the speed clamp stays dormant in an ordinary scene', clamped === 0, `${clamped} clamp events`)
+    ok('… while the scene runs normally', bodies.every(finite))
+  }
+
+  // A rigid joint holds its rest length under load.
+  {
+    const world = new World()
+    world.params.gravity = 15
+    const top = world.add(new SoftBody(disk(0, 11, 0.9, 16)))
+    const hang = world.add(new SoftBody(disk(0, 8, 0.9, 16)))
+    for (let i = 0; i < top.n; i++) if (top.x[i * 2 + 1] > 11.5) top.setPinned(i, true)
+    const id = world.addDistance(top, 1, hang, 1, { rest: 2.5, compliance: 0 })
+    void id
+    run(world, 4.0)
+    const d = Math.hypot(
+      top.x[1 * 2] - hang.x[1 * 2],
+      top.x[1 * 2 + 1] - hang.x[1 * 2 + 1],
+    )
+    close('a rigid joint holds its rest length under gravity', d, 2.5, 0.05)
+  }
+
+  // Compliance is a material constant: the SAME value must behave the same at
+  // different solver settings. This is the whole reason for using XPBD rather
+  // than a raw stiffness factor.
+  {
+    function hangStretch(substeps: number, compliance: number): number {
+      const world = new World()
+      world.params.gravity = 15
+      world.params.substeps = substeps
+      const anchor = world.add(new SoftBody(disk(0, 12, 0.7, 14)))
+      const load = world.add(new SoftBody(disk(0, 9, 1.1, 16), { density: 3 }))
+      for (let i = 0; i < anchor.n; i++) anchor.setPinned(i, true)
+      world.addDistance(anchor, 1, load, 1, { rest: 2.0, compliance })
+      run(world, 6.0)
+      return Math.hypot(
+        anchor.x[1 * 2] - load.x[1 * 2],
+        anchor.x[1 * 2 + 1] - load.x[1 * 2 + 1],
+      ) - 2.0
+    }
+
+    const soft4 = hangStretch(4, 0.02)
+    const soft16 = hangStretch(16, 0.02)
+    const stiff = hangStretch(8, 0.001)
+    console.log(`  \u00b7 stretch: compliance 0.02 @4 substeps ${soft4.toFixed(4)}, @16 ${soft16.toFixed(4)}; compliance 0.001 ${stiff.toFixed(4)}`)
+    ok('compliance is independent of substep count', Math.abs(soft4 - soft16) < 0.1 * Math.abs(soft4) + 0.01,
+       `${soft4.toFixed(4)} vs ${soft16.toFixed(4)}`)
+    ok('lower compliance stretches less', stiff < soft4, `${stiff.toFixed(4)} vs ${soft4.toFixed(4)}`)
+  }
+
+  // Inequality kinds act in one direction only.
+  {
+    const world = new World()
+    world.params.gravity = 0
+    world.params.damping = 0
+    world.bounds = { minX: -50, maxX: 50, minY: -50, maxY: 50 }
+    const a = world.add(new SoftBody(disk(-2, 5, 0.8, 14)))
+    const b = world.add(new SoftBody(disk(2, 5, 0.8, 14)))
+    const gap = () => Math.hypot(a.x[1 * 2] - b.x[1 * 2], a.x[1 * 2 + 1] - b.x[1 * 2 + 1])
+
+    // Max with a rest far longer than the gap: the "rope" is slack, nothing happens.
+    world.addDistance(a, 1, b, 1, { rest: 20, kind: DistanceKind.Max })
+    const before = gap()
+    run(world, 1.5)
+    close('a slack max-distance constraint does nothing', gap(), before, 1e-6)
+  }
+
+  {
+    const world = new World()
+    world.params.gravity = 0
+    world.params.damping = 0
+    world.bounds = { minX: -50, maxX: 50, minY: -50, maxY: 50 }
+    const a = world.add(new SoftBody(disk(-6, 5, 0.8, 14)))
+    const b = world.add(new SoftBody(disk(6, 5, 0.8, 14)))
+    const gap = () => Math.hypot(a.x[1 * 2] - b.x[1 * 2], a.x[1 * 2 + 1] - b.x[1 * 2 + 1])
+    const before = gap()
+    world.addDistance(a, 1, b, 1, { rest: 4, kind: DistanceKind.Max })
+    run(world, 3.0)
+    ok('a taut max-distance constraint reels them in', gap() < before - 1, `${before.toFixed(2)} → ${gap().toFixed(2)}`)
+    ok('… and stops at the limit, not past it', gap() > 3.5, `${gap().toFixed(2)}`)
+  }
+}
+
+section('constraints across body removal')
+{
+  const world = new World()
+  world.params.gravity = 10
+  const a = world.add(new SoftBody(disk(-2, 9, 0.8, 14)))
+  const b = world.add(new SoftBody(disk(0, 9, 0.8, 14)))
+  const c = world.add(new SoftBody(disk(2, 9, 0.8, 14)))
+  for (let i = 0; i < a.n; i++) a.setPinned(i, true)
+  world.addDistance(a, 1, b, 1, { rest: 2 })
+  world.addDistance(b, 1, c, 1, { rest: 2 })
+  ok('two constraints are live', world.distance.liveCount === 2, `${world.distance.liveCount}`)
+
+  run(world, 1.0)
+  world.remove(b)
+  ok('removing a body drops the constraints that touched it', world.distance.liveCount === 0, `${world.distance.liveCount}`)
+  ok('the pool compacted to the survivors', world.particles.count === a.n + c.n)
+  ok('surviving bodies keep valid views', a.x[0] === world.particles.x[a.particle(0) * 2] && c.x[0] === world.particles.x[c.particle(0) * 2])
+  run(world, 2.0)
+  ok('the world still steps after a removal', finite(a) && finite(c))
+
+  // A constraint added after the rebuild must resolve against the new indices.
+  world.addDistance(a, 1, c, 1, { rest: 3 })
+  run(world, 3.0)
+  const d = Math.hypot(a.x[1 * 2] - c.x[1 * 2], a.x[1 * 2 + 1] - c.x[1 * 2 + 1])
+  close('a constraint added after a rebuild still works', d, 3, 0.15)
+}
+
+section('chain of joints')
+{
+  const world = new World()
+  world.params.gravity = 14
+  const links: SoftBody[] = []
+  for (let i = 0; i < 5; i++) links.push(world.add(new SoftBody(disk(0, 12 - i * 1.6, 0.6, 14))))
+  for (let i = 0; i < links[0].n; i++) links[0].setPinned(i, true)
+  for (let i = 1; i < links.length; i++) world.addDistance(links[i - 1], 1, links[i], 1, { rest: 1.6 })
+
+  run(world, 6.0)
+  ok('the chain stays finite', links.every(finite))
+  let worst = 0
+  for (let i = 1; i < links.length; i++) {
+    const d = Math.hypot(
+      links[i - 1].x[1 * 2] - links[i].x[1 * 2],
+      links[i - 1].x[1 * 2 + 1] - links[i].x[1 * 2 + 1],
+    )
+    worst = Math.max(worst, Math.abs(d - 1.6))
+  }
+  ok('every link holds its length', worst < 0.12, `worst error ${worst.toFixed(4)}`)
+  ok('the chain hangs below its anchor', links[4].x[1 * 2 + 1] < links[0].x[1 * 2 + 1] - 4)
 }
 
 section('performance')

@@ -36,6 +36,53 @@ function dropBlob(): void { spawn(blob(rand(-6, 6), rand(9, 12), rand(1.0, 1.5),
 function dropBox(): void { spawn(box(rand(-6, 6), rand(9, 12), rand(1.6, 2.6), rand(1.2, 2.0), 5, 4)) }
 function dropPoly(): void { spawn(regular(rand(-6, 6), rand(9, 12), rand(1.0, 1.5), 5 + Math.floor(rand(0, 3)), rand(0, 3))) }
 
+/** Vertical chain of small bodies, top pinned, joined link to link. */
+function chainScene(): void {
+  world.clear()
+  colourCursor = 0
+  renderer.sync()
+  const links: SoftBody[] = []
+  for (let i = 0; i < 6; i++) links.push(spawn(disk(-3, 12.5 - i * 1.7, 0.6, 14)))
+  for (let i = 0; i < links[0].n; i++) links[0].setPinned(i, true)
+  for (let i = 1; i < links.length; i++) {
+    world.addDistance(links[i - 1], 1, links[i], 1, { rest: 1.7 })
+  }
+  // A heavy weight on the end, to show the joints carrying real load. No explicit
+  // rest length: it defaults to the current separation, so the scene starts settled.
+  const weight = spawn(box(-3, 1.2, 1.8, 1.2, 4, 3))
+  world.addDistance(links[links.length - 1], 1, weight, 1)
+  renderer.sync()
+}
+
+/** Row of boxes joined end to end, both ends pinned — a rope bridge. */
+function bridgeScene(): void {
+  world.clear()
+  colourCursor = 0
+  renderer.sync()
+  const planks: SoftBody[] = []
+  const count = 7
+  for (let i = 0; i < count; i++) {
+    planks.push(spawn(box(-7 + i * 2.3, 9, 1.9, 0.6, 4, 2)))
+  }
+  for (let i = 0; i < planks[0].n; i++) {
+    if (planks[0].x[i * 2] < -7.6) planks[0].setPinned(i, true)
+  }
+  const last = planks[count - 1]
+  for (let i = 0; i < last.n; i++) {
+    if (last.x[i * 2] > 8.4) last.setPinned(i, true)
+  }
+  for (let i = 1; i < count; i++) {
+    // join the right edge of one plank to the left edge of the next
+    const a = planks[i - 1], b = planks[i]
+    let ra = 0, lb = 0
+    for (let k = 0; k < a.n; k++) if (a.x[k * 2] > a.x[ra * 2]) ra = k
+    for (let k = 0; k < b.n; k++) if (b.x[k * 2] < b.x[lb * 2]) lb = k
+    world.addDistance(a, ra, b, lb, { rest: 0.45 })
+  }
+  spawn(disk(0, 13, 1.0, 18))
+  renderer.sync()
+}
+
 function resetScene(): void {
   world.clear()
   colourCursor = 0
@@ -67,6 +114,14 @@ const gArea = group(controls, 'Area')
 slider(gArea, 'Stiffness', { min: 0, max: 1, step: 0.01, value: p.areaStiffness, format: pct }, v => { p.areaStiffness = v })
 slider(gArea, 'Pressure', { min: 0.6, max: 1.6, step: 0.01, value: p.pressure, format: v => `${v.toFixed(2)}×` }, v => { p.pressure = v })
 
+const gJoint = group(controls, 'Joints')
+let jointCompliance = 0
+slider(
+  gJoint, 'Compliance',
+  { min: 0, max: 0.05, step: 0.001, value: jointCompliance, format: v => (v === 0 ? 'rigid' : v.toFixed(3)) },
+  v => { jointCompliance = v },
+)
+
 const gContact = group(controls, 'Contacts')
 slider(gContact, 'Restitution', { min: 0, max: 0.9, step: 0.01, value: p.restitution, format: pct }, v => { p.restitution = v })
 slider(gContact, 'Friction', { min: 0, max: 1.5, step: 0.01, value: p.friction, format: v => v.toFixed(2) }, v => { p.friction = v })
@@ -92,6 +147,8 @@ buttons(gScene, [
   { label: 'Polygon', onClick: dropPoly },
   { label: 'Rest shape', onClick: () => { for (const b of world.bodies) b.resetToRest() } },
   { label: 'Reset', onClick: resetScene },
+  { label: 'Chain', onClick: chainScene },
+  { label: 'Bridge', onClick: bridgeScene },
 ])
 
 const gRun = group(controls, 'Run')
@@ -128,10 +185,39 @@ function pickParticle(wx: number, wy: number): { body: SoftBody; particle: numbe
   return best
 }
 
+/** First endpoint of a joint being drawn, waiting for its second click. */
+let pendingLink: { body: SoftBody; particle: number } | null = null
+
+function clearPendingLink(): void {
+  pendingLink = null
+  renderer.setPendingLink(null)
+}
+
 canvas.addEventListener('pointerdown', e => {
   renderer.screenToWorld(e.clientX, e.clientY, canvas.getBoundingClientRect(), mouse)
   const hit = pickParticle(mouse.x, mouse.y)
-  if (!hit) return
+  if (!hit) {
+    if (e.altKey) clearPendingLink()
+    return
+  }
+
+  // Alt+click picks two particles and joins them — the two may be on different
+  // bodies (a joint) or the same one (a stiffener).
+  if (e.altKey) {
+    if (!pendingLink) {
+      pendingLink = hit
+      renderer.setPendingLink(hit.body.x[hit.particle * 2], hit.body.x[hit.particle * 2 + 1])
+    } else if (pendingLink.body === hit.body && pendingLink.particle === hit.particle) {
+      clearPendingLink()
+    } else {
+      world.addDistance(pendingLink.body, pendingLink.particle, hit.body, hit.particle, {
+        compliance: jointCompliance,
+      })
+      clearPendingLink()
+    }
+    return
+  }
+
   if (e.shiftKey) {
     hit.body.setPinned(hit.particle, !hit.body.pinned[hit.particle])
     return
@@ -157,6 +243,7 @@ canvas.addEventListener('pointercancel', releaseGrab)
 
 window.addEventListener('keydown', e => {
   if (e.code === 'Space') { e.preventDefault(); togglePause() }
+  else if (e.key === 'Escape') clearPendingLink()
   else if (e.key === '.') { paused = true; stepOnce = true; playButton.textContent = 'Play' }
   else if (e.key === 'r') resetScene()
 })
@@ -198,6 +285,12 @@ function frame(now: number): void {
   }
 
   smoothedMs += (stepMs - smoothedMs) * 0.1
+  if (pendingLink) {
+    renderer.setPendingLink(
+      pendingLink.body.x[pendingLink.particle * 2],
+      pendingLink.body.x[pendingLink.particle * 2 + 1],
+    )
+  }
   renderer.update()
   debug.update()
   renderer.render()
@@ -213,6 +306,7 @@ function frame(now: number): void {
     `particles  ${particles}\n` +
     `triangles  ${tris}\n` +
     `contacts   ${world.contactTotal}\n` +
+    `joints     ${world.distance.liveCount}\n` +
     `step       ${smoothedMs.toFixed(2)} ms`
 
   requestAnimationFrame(frame)
