@@ -1,0 +1,274 @@
+import type { Shape } from '../geom/shapes'
+import { polygonArea } from './AreaConstraint'
+import { makeCluster, type Cluster } from './ShapeMatcher'
+
+export interface SoftBodyOptions {
+  /** mass per unit area */
+  density?: number
+  color?: number
+  /**
+   * Local cluster side length, as a fraction of the body's largest extent.
+   * 0 (default) = one global cluster, which behaves like a rigid rest shape being
+   * pulled at. Smaller fractions allow global bending, because each region matches
+   * its own rest patch.
+   */
+  clusterFraction?: number
+  /** how far neighbouring clusters overlap, as a fraction of the cluster side */
+  clusterOverlap?: number
+}
+
+let nextId = 1
+
+/**
+ * A soft body: N point masses plus a stored rest shape. There are no springs —
+ * all restoring behaviour comes from shape matching against `rest`.
+ */
+export class SoftBody {
+  readonly id = nextId++
+  readonly n: number
+  readonly color: number
+
+  /** current positions, flat xy */
+  readonly x: Float64Array
+  /** positions at the start of the current substep (for velocity update + friction) */
+  readonly prev: Float64Array
+  readonly v: Float64Array
+  readonly invMass: Float64Array
+  readonly mass: Float64Array
+  /** rest positions, flat xy — the reference the body always wants to return to */
+  readonly rest: Float64Array
+
+  readonly outline: Int32Array
+  readonly tris: Uint32Array
+  readonly restArea: number
+
+  clusters: Cluster[] = []
+  private clusterFraction: number
+  private clusterOverlap: number
+
+  /** shape-matching goal accumulators */
+  readonly goal: Float64Array
+  readonly goalW: Float64Array
+
+  /** per-particle pin flag; pinned particles have invMass 0 */
+  readonly pinned: Uint8Array
+
+  /** body AABB, refreshed by updateAABB() */
+  minX = 0; minY = 0; maxX = 0; maxY = 0
+
+  constructor(shape: Shape, opts: SoftBodyOptions = {}) {
+    const density = opts.density ?? 1
+    this.color = opts.color ?? 0x6ea8ff
+    this.n = shape.points.length / 2
+    this.x = Float64Array.from(shape.points)
+    this.rest = Float64Array.from(shape.points)
+    this.prev = Float64Array.from(shape.points)
+    this.v = new Float64Array(this.n * 2)
+    this.mass = new Float64Array(this.n)
+    this.invMass = new Float64Array(this.n)
+    this.goal = new Float64Array(this.n * 2)
+    this.goalW = new Float64Array(this.n)
+    this.pinned = new Uint8Array(this.n)
+    this.outline = Int32Array.from(shape.outline)
+    this.tris = Uint32Array.from(shape.tris)
+
+    this.restArea = Math.abs(polygonArea(this.rest, this.outline))
+
+    // Distribute mass by the triangle area each particle touches, so a hub
+    // particle is not artificially light next to the dense outline ring.
+    for (let t = 0; t < this.tris.length; t += 3) {
+      const a = this.tris[t], b = this.tris[t + 1], c = this.tris[t + 2]
+      const area = Math.abs(
+        (this.rest[b * 2] - this.rest[a * 2]) * (this.rest[c * 2 + 1] - this.rest[a * 2 + 1]) -
+        (this.rest[b * 2 + 1] - this.rest[a * 2 + 1]) * (this.rest[c * 2] - this.rest[a * 2]),
+      ) * 0.5
+      const m = (area * density) / 3
+      this.mass[a] += m
+      this.mass[b] += m
+      this.mass[c] += m
+    }
+    const floor = (this.restArea * density) / (this.n * 100)
+    for (let i = 0; i < this.n; i++) {
+      if (this.mass[i] < floor) this.mass[i] = floor
+      this.invMass[i] = 1 / this.mass[i]
+    }
+
+    this.clusterFraction = opts.clusterFraction ?? 0
+    this.clusterOverlap = opts.clusterOverlap ?? 0.5
+    this.rebuildClusters(this.clusterFraction, this.clusterOverlap)
+    this.updateAABB()
+  }
+
+  /**
+   * Rebuild the cluster decomposition.
+   *
+   * `fraction` = 0 gives one global cluster: the body then matches a single rigid
+   * rest shape, which resists bending almost completely. Otherwise the rest shape
+   * is tiled by overlapping square regions of side `fraction × body extent`, and
+   * each region matches its own rest patch. Bending emerges because neighbouring
+   * regions can rotate relative to one another while each stays locally rigid.
+   *
+   * The regions must be compact patches, not runs along the outline: a window of
+   * consecutive boundary vertices on a beam is a collinear strip that never sees
+   * the opposite face, so it constrains nothing across the thickness.
+   *
+   * @param fraction cluster side length as a fraction of the body's largest extent
+   * @param overlap how far each region reaches past its cell, as a fraction of the cell
+   */
+  rebuildClusters(fraction: number, overlap: number): void {
+    this.clusterFraction = fraction
+    this.clusterOverlap = overlap
+    this.clusters = []
+
+    const all = Array.from({ length: this.n }, (_, i) => i)
+    if (fraction <= 0) {
+      this.clusters.push(makeCluster(all, this.rest, this.mass))
+      return
+    }
+
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+    for (let i = 0; i < this.n; i++) {
+      minX = Math.min(minX, this.rest[i * 2]); maxX = Math.max(maxX, this.rest[i * 2])
+      minY = Math.min(minY, this.rest[i * 2 + 1]); maxY = Math.max(maxY, this.rest[i * 2 + 1])
+    }
+    const extent = Math.max(maxX - minX, maxY - minY)
+    const cell = Math.max(1e-6, fraction * extent)
+    const nx = Math.max(1, Math.ceil((maxX - minX) / cell))
+    const ny = Math.max(1, Math.ceil((maxY - minY) / cell))
+    if (nx * ny <= 1) {
+      this.clusters.push(makeCluster(all, this.rest, this.mass))
+      return
+    }
+
+    const pad = cell * overlap
+    const covered = new Uint8Array(this.n)
+    const centres: { x: number; y: number }[] = []
+    const members: number[][] = []
+
+    for (let gy = 0; gy < ny; gy++) {
+      for (let gx = 0; gx < nx; gx++) {
+        const x0 = minX + gx * cell, y0 = minY + gy * cell
+        const idx: number[] = []
+        let core = 0
+        for (let i = 0; i < this.n; i++) {
+          const px = this.rest[i * 2], py = this.rest[i * 2 + 1]
+          if (px >= x0 - pad && px <= x0 + cell + pad && py >= y0 - pad && py <= y0 + cell + pad) {
+            idx.push(i)
+            if (px >= x0 && px <= x0 + cell && py >= y0 && py <= y0 + cell) core++
+          }
+        }
+        // A region needs a real 2D spread to define a rotation, and at least one
+        // particle it is primarily responsible for.
+        if (core === 0 || idx.length < 3 || SoftBody.isDegenerate(idx, this.rest)) continue
+        for (const i of idx) covered[i] = 1
+        centres.push({ x: x0 + cell / 2, y: y0 + cell / 2 })
+        members.push(idx)
+      }
+    }
+
+    if (members.length === 0) {
+      this.clusters.push(makeCluster(all, this.rest, this.mass))
+      return
+    }
+
+    // Any particle the grid missed (thin tips, sparse corners) joins its nearest region.
+    for (let i = 0; i < this.n; i++) {
+      if (covered[i]) continue
+      let best = 0, bestD = Infinity
+      for (let k = 0; k < centres.length; k++) {
+        const d = (centres[k].x - this.rest[i * 2]) ** 2 + (centres[k].y - this.rest[i * 2 + 1]) ** 2
+        if (d < bestD) { bestD = d; best = k }
+      }
+      members[best].push(i)
+    }
+
+    for (const idx of members) this.clusters.push(makeCluster(idx, this.rest, this.mass))
+  }
+
+  /** True when the points are (near) collinear — such a set has no stable 2D fit. */
+  private static isDegenerate(idx: number[], rest: Float64Array): boolean {
+    let cx = 0, cy = 0
+    for (const i of idx) { cx += rest[i * 2]; cy += rest[i * 2 + 1] }
+    cx /= idx.length; cy /= idx.length
+    let a = 0, b = 0, d = 0
+    for (const i of idx) {
+      const px = rest[i * 2] - cx, py = rest[i * 2 + 1] - cy
+      a += px * px; b += px * py; d += py * py
+    }
+    const trace = a + d
+    if (trace < 1e-12) return true
+    // Ratio of the smaller principal spread to the larger.
+    const disc = Math.sqrt(Math.max(0, ((a - d) / 2) ** 2 + b * b))
+    const small = trace / 2 - disc
+    const large = trace / 2 + disc
+    return small / large < 1e-4
+  }
+
+  get currentClusterFraction(): number { return this.clusterFraction }
+  get currentClusterOverlap(): number { return this.clusterOverlap }
+
+  setPinned(i: number, pinned: boolean): void {
+    this.pinned[i] = pinned ? 1 : 0
+    this.invMass[i] = pinned ? 0 : 1 / this.mass[i]
+    if (pinned) {
+      this.v[i * 2] = 0
+      this.v[i * 2 + 1] = 0
+    }
+  }
+
+  translate(dx: number, dy: number): void {
+    for (let i = 0; i < this.n; i++) {
+      this.x[i * 2] += dx
+      this.x[i * 2 + 1] += dy
+      this.prev[i * 2] += dx
+      this.prev[i * 2 + 1] += dy
+    }
+    this.updateAABB()
+  }
+
+  /** Reset to the rest shape at its current centre of mass, zero velocity. */
+  resetToRest(): void {
+    let cx = 0, cy = 0, rx = 0, ry = 0, total = 0
+    for (let i = 0; i < this.n; i++) {
+      const m = this.mass[i]
+      cx += this.x[i * 2] * m
+      cy += this.x[i * 2 + 1] * m
+      rx += this.rest[i * 2] * m
+      ry += this.rest[i * 2 + 1] * m
+      total += m
+    }
+    cx /= total; cy /= total; rx /= total; ry /= total
+    for (let i = 0; i < this.n; i++) {
+      this.x[i * 2] = this.rest[i * 2] - rx + cx
+      this.x[i * 2 + 1] = this.rest[i * 2 + 1] - ry + cy
+      this.prev[i * 2] = this.x[i * 2]
+      this.prev[i * 2 + 1] = this.x[i * 2 + 1]
+    }
+    this.v.fill(0)
+    this.updateAABB()
+  }
+
+  updateAABB(): void {
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+    for (let i = 0; i < this.n; i++) {
+      const px = this.x[i * 2], py = this.x[i * 2 + 1]
+      if (px < minX) minX = px
+      if (px > maxX) maxX = px
+      if (py < minY) minY = py
+      if (py > maxY) maxY = py
+    }
+    this.minX = minX; this.minY = minY; this.maxX = maxX; this.maxY = maxY
+  }
+
+  centreOfMass(out: { x: number; y: number }): void {
+    let cx = 0, cy = 0, total = 0
+    for (let i = 0; i < this.n; i++) {
+      const m = this.mass[i]
+      cx += this.x[i * 2] * m
+      cy += this.x[i * 2 + 1] * m
+      total += m
+    }
+    out.x = cx / total
+    out.y = cy / total
+  }
+}

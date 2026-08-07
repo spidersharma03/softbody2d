@@ -1,0 +1,478 @@
+/**
+ * Headless checks for the solver. Run with `npm run test`.
+ * These assert the physical invariants the design depends on — stability, shape
+ * recovery, area preservation, non-penetration — not exact numbers.
+ */
+import { polygonArea } from '../core/AreaConstraint'
+import { SoftBody } from '../core/SoftBody'
+import { World } from '../core/World'
+import { blob, box, disk, regular } from '../geom/shapes'
+import { earClip, signedArea } from '../geom/triangulate'
+import { pointInTriangle, triTriSAT } from '../collision/NarrowPhase'
+import { BroadPhase } from '../collision/BroadPhase'
+import { makeCluster, matchCluster } from '../core/ShapeMatcher'
+
+let failures = 0
+let checks = 0
+
+function ok(name: string, condition: boolean, detail = ''): void {
+  checks++
+  if (condition) {
+    console.log(`  ✓ ${name}`)
+  } else {
+    failures++
+    console.log(`  ✗ ${name}${detail ? `  — ${detail}` : ''}`)
+  }
+}
+
+function close(name: string, got: number, want: number, tol: number): void {
+  ok(name, Math.abs(got - want) <= tol, `got ${got.toFixed(4)}, want ${want.toFixed(4)} ±${tol}`)
+}
+
+function section(title: string): void {
+  console.log(`\n${title}`)
+}
+
+function finite(b: SoftBody): boolean {
+  for (let i = 0; i < b.n * 2; i++) if (!Number.isFinite(b.x[i]) || !Number.isFinite(b.v[i])) return false
+  return true
+}
+
+function run(world: World, seconds: number, dt = 1 / 60): void {
+  const steps = Math.round(seconds / dt)
+  for (let i = 0; i < steps; i++) world.step(dt)
+}
+
+// ---------------------------------------------------------------- geometry
+
+section('triangulation')
+{
+  for (const [name, shape] of [
+    ['disk', disk(0, 0, 1, 20)],
+    ['box', box(0, 0, 2, 1, 4, 3)],
+    ['pentagon', regular(0, 0, 1, 5)],
+    ['blob', blob(0, 0, 1, 24, 0.3)],
+  ] as const) {
+    const triCount = shape.tris.length / 3
+    let area = 0
+    for (let t = 0; t < shape.tris.length; t += 3) {
+      area += Math.abs(signedArea(shape.points, [shape.tris[t], shape.tris[t + 1], shape.tris[t + 2]]))
+    }
+    const outlineArea = Math.abs(signedArea(shape.points, shape.outline))
+    ok(`${name}: non-empty triangulation`, triCount > 0)
+    close(`${name}: triangles cover the outline`, area, outlineArea, outlineArea * 1e-6)
+  }
+
+  // Ear clipping on a deliberately concave polygon (an L shape).
+  const L = [0, 0, 3, 0, 3, 1, 1, 1, 1, 3, 0, 3]
+  const tris = earClip(L, [0, 1, 2, 3, 4, 5])
+  let lArea = 0
+  for (let t = 0; t < tris.length; t += 3) {
+    lArea += Math.abs(signedArea(L, [tris[t], tris[t + 1], tris[t + 2]]))
+  }
+  ok('concave L: 4 triangles from 6 vertices', tris.length / 3 === 4, `got ${tris.length / 3}`)
+  close('concave L: area preserved', lArea, 5, 1e-9)
+}
+
+// ------------------------------------------------------------ shape matching
+
+section('shape matching')
+{
+  const shape = regular(0, 0, 1, 8)
+  const n = shape.points.length / 2
+  const mass = new Float64Array(n).fill(1)
+  const rest = Float64Array.from(shape.points)
+  const cluster = makeCluster(Array.from({ length: n }, (_, i) => i), rest, mass)
+
+  // A rigidly transformed configuration must be matched exactly: the goal should
+  // land back on the input, meaning zero restoring force.
+  const angle = 0.7
+  const ca = Math.cos(angle), sa = Math.sin(angle)
+  const x = new Float64Array(n * 2)
+  for (let i = 0; i < n; i++) {
+    x[i * 2] = ca * rest[i * 2] - sa * rest[i * 2 + 1] + 3
+    x[i * 2 + 1] = sa * rest[i * 2] + ca * rest[i * 2 + 1] - 2
+  }
+  const goal = new Float64Array(n * 2)
+  const goalW = new Float64Array(n)
+  matchCluster(cluster, x, mass, 0, goal, goalW)
+  let maxErr = 0
+  for (let i = 0; i < n; i++) {
+    maxErr = Math.max(maxErr, Math.abs(goal[i * 2] / goalW[i] - x[i * 2]), Math.abs(goal[i * 2 + 1] / goalW[i] - x[i * 2 + 1]))
+  }
+  ok('rigid motion is matched exactly (goal === current)', maxErr < 1e-9, `max err ${maxErr}`)
+
+  // A uniformly scaled configuration: the rigid goal keeps the REST size, so the
+  // goal must be the rest shape rotated into place, not the scaled one.
+  const s = 1.5
+  for (let i = 0; i < n; i++) {
+    x[i * 2] = rest[i * 2] * s
+    x[i * 2 + 1] = rest[i * 2 + 1] * s
+  }
+  goal.fill(0); goalW.fill(0)
+  matchCluster(cluster, x, mass, 0, goal, goalW)
+  let goalR = 0
+  for (let i = 0; i < n; i++) goalR += Math.hypot(goal[i * 2] / goalW[i], goal[i * 2 + 1] / goalW[i]) / n
+  close('rigid goal restores rest scale under uniform stretch', goalR, 1, 1e-9)
+
+  // With beta = 1 the linear goal is area-normalised, so it also cannot inflate.
+  goal.fill(0); goalW.fill(0)
+  matchCluster(cluster, x, mass, 1, goal, goalW)
+  let goalR2 = 0
+  for (let i = 0; i < n; i++) goalR2 += Math.hypot(goal[i * 2] / goalW[i], goal[i * 2 + 1] / goalW[i]) / n
+  close('linear goal is area-normalised', goalR2, 1, 1e-9)
+}
+
+// ---------------------------------------------------------------- narrow phase
+
+section('narrow phase')
+{
+  const mtv = { nx: 0, ny: 0, depth: 0 }
+  const A = Float64Array.from([0, 0, 2, 0, 1, 2])
+  const far = Float64Array.from([10, 10, 12, 10, 11, 12])
+  ok('separated triangles report no overlap', !triTriSAT(A, far, mtv))
+
+  // B overlaps A from the right; the MTV must point from A toward B.
+  const B = Float64Array.from([1.2, 0.2, 3.2, 0.2, 2.2, 2.2])
+  ok('overlapping triangles are detected', triTriSAT(A, B, mtv))
+  ok('MTV points from A toward B', mtv.nx > 0, `n = (${mtv.nx.toFixed(2)}, ${mtv.ny.toFixed(2)})`)
+  ok('MTV depth is positive', mtv.depth > 0, `${mtv.depth}`)
+
+  // A vertex just inside the bottom edge of a CCW triangle must be pushed DOWN,
+  // out of the triangle. A sign error here would pull bodies together instead.
+  for (const [name, tri] of [
+    ['CCW', [0, 0, 4, 0, 2, 3]],
+    ['CW (inverted)', [0, 0, 2, 3, 4, 0]],
+  ] as const) {
+    const hit = pointInTriangle(2, 0.1, tri[0], tri[1], tri[2], tri[3], tri[4], tri[5])
+    ok(`${name} triangle: interior point is detected`, hit.hit)
+    close(`${name} triangle: depth is the distance to the nearest edge`, hit.depth, 0.1, 1e-9)
+    ok(`${name} triangle: normal points out of the triangle`, hit.ny < -0.99, `n = (${hit.nx.toFixed(2)}, ${hit.ny.toFixed(2)})`)
+    // The anchor lies on the bottom edge, so its weights must sum to 1 with none on the apex.
+    const sum = hit.w0 + hit.w1 + hit.w2
+    close(`${name} triangle: barycentric weights sum to 1`, sum, 1, 1e-9)
+  }
+
+  const miss = pointInTriangle(10, 10, 0, 0, 4, 0, 2, 3)
+  ok('exterior point is rejected', !miss.hit)
+}
+
+// ------------------------------------------------------------------ dynamics
+
+section('free fall and rest recovery')
+{
+  const world = new World()
+  world.params.gravity = 10
+  world.params.damping = 0
+  world.params.alpha = 0.9
+  world.params.areaStiffness = 0
+  world.bounds = { minX: -50, maxX: 50, minY: -1000, maxY: 1000 }
+  const body = world.add(new SoftBody(disk(0, 0, 1, 16)))
+
+  run(world, 1.0)
+  const com = { x: 0, y: 0 }
+  body.centreOfMass(com)
+  // Semi-implicit Euler drops by ½g t² + ½ g h t of extra per-substep drift.
+  close('free fall reaches ≈ ½gt²', com.y, -5, 0.15)
+  ok('free fall stays finite', finite(body))
+
+  // Deform hard, then let it recover with no gravity.
+  world.params.gravity = 0
+  for (let i = 0; i < body.n; i++) body.x[i * 2] *= 2.5
+  body.v.fill(0)
+  run(world, 3.0)
+  let radius = 0
+  body.centreOfMass(com)
+  for (let i = 0; i < body.n; i++) {
+    radius += Math.hypot(body.x[i * 2] - com.x, body.x[i * 2 + 1] - com.y) / body.n
+  }
+  // The hub particle sits at the centre, so the mean radius is below 1 by design.
+  const restRadius = (16 * 1 + 0) / 17
+  close('body returns to its rest shape after a 2.5× stretch', radius, restRadius, 0.02)
+}
+
+section('stability under extreme settings')
+{
+  for (const alpha of [0.02, 0.5, 1.0]) {
+    for (const beta of [0, 1]) {
+      const world = new World()
+      world.params.alpha = alpha
+      world.params.beta = beta
+      world.params.gravity = 25
+      const bodies = [
+        world.add(new SoftBody(disk(-2, 3, 1.2, 18))),
+        world.add(new SoftBody(blob(0, 6, 1.4, 24, 0.3))),
+        world.add(new SoftBody(box(2, 9, 2.2, 1.5, 5, 4))),
+      ]
+      run(world, 4.0)
+      const stable = bodies.every(finite)
+      ok(`α=${alpha} β=${beta}: no NaN / blow-up over 4 s`, stable)
+    }
+  }
+}
+
+section('area preservation')
+{
+  const world = new World()
+  world.params.gravity = 20
+  world.params.alpha = 0.15 // very soft — shape matching alone would let it flatten
+  world.params.areaStiffness = 1
+  const body = world.add(new SoftBody(disk(0, 3, 1.2, 20)))
+  run(world, 4.0)
+  const area = Math.abs(polygonArea(body.x, body.outline))
+  const ratio = area / body.restArea
+  ok('soft body under load keeps ≥ 92% of its area', ratio > 0.92, `ratio ${ratio.toFixed(3)}`)
+  ok('… and does not inflate past 108%', ratio < 1.08, `ratio ${ratio.toFixed(3)}`)
+
+  world.params.areaStiffness = 0
+  world.params.pressure = 1
+  const soft = new World()
+  soft.params.gravity = 20
+  soft.params.alpha = 0.15
+  soft.params.areaStiffness = 0
+  const b2 = soft.add(new SoftBody(disk(0, 3, 1.2, 20)))
+  run(soft, 4.0)
+  const ratio2 = Math.abs(polygonArea(b2.x, b2.outline)) / b2.restArea
+  ok('the constraint is what keeps the area (off ⇒ measurably lower)', ratio2 < ratio, `off ${ratio2.toFixed(3)} vs on ${ratio.toFixed(3)}`)
+}
+
+section('containment and non-penetration')
+{
+  const world = new World()
+  world.params.gravity = 20
+  world.params.restitution = 0.3
+  const bodies = [
+    world.add(new SoftBody(disk(-3, 4, 1.1, 18))),
+    world.add(new SoftBody(disk(-3, 7, 1.1, 18))),
+    world.add(new SoftBody(blob(3, 5, 1.3, 22, 0.25))),
+    world.add(new SoftBody(box(0, 10, 2.4, 1.4, 5, 4))),
+  ]
+  run(world, 6.0)
+
+  const b = world.bounds
+  let worst = 0
+  for (const body of bodies) {
+    for (let i = 0; i < body.n; i++) {
+      worst = Math.max(
+        worst,
+        b.minX - body.x[i * 2], body.x[i * 2] - b.maxX,
+        b.minY - body.x[i * 2 + 1], body.x[i * 2 + 1] - b.maxY,
+      )
+    }
+  }
+  ok('every particle stays inside the walls', worst < 0.02, `worst escape ${worst.toFixed(4)}`)
+  ok('stack stays finite', bodies.every(finite))
+
+  // Bodies must not have merged: check pairwise centre distance against radii.
+  const c1 = { x: 0, y: 0 }, c2 = { x: 0, y: 0 }
+  bodies[0].centreOfMass(c1)
+  bodies[1].centreOfMass(c2)
+  const d = Math.hypot(c1.x - c2.x, c1.y - c2.y)
+  ok('two stacked disks did not pass through each other', d > 1.4, `centre distance ${d.toFixed(3)}`)
+}
+
+section('containment under a large mass ratio')
+{
+  // A heavy body resting on a very soft one is the classic PBD failure case: one
+  // solver pass leaves a large residual and particles used to be squeezed clean
+  // out through the walls. Containment must hold regardless.
+  for (const density of [1, 6, 20]) {
+    const world = new World()
+    world.params.alpha = 0.12
+    world.params.gravity = 25
+    const bodies = [
+      world.add(new SoftBody(blob(0, 2, 1.6, 28, 0.28))),
+      world.add(new SoftBody(box(0, 5, 3, 1.5, 6, 4), { density })),
+      world.add(new SoftBody(box(0, 8, 3, 1.5, 6, 4), { density })),
+    ]
+    run(world, 8.0)
+    const b = world.bounds
+    let escape = -Infinity
+    for (const body of bodies) {
+      for (let i = 0; i < body.n; i++) {
+        escape = Math.max(
+          escape,
+          b.minX - body.x[i * 2], body.x[i * 2] - b.maxX,
+          b.minY - body.x[i * 2 + 1], body.x[i * 2 + 1] - b.maxY,
+        )
+      }
+    }
+    ok(`density ratio ${density}:1 — nothing escapes the world`, escape <= 1e-9, `escape ${escape.toFixed(4)}`)
+    ok(`density ratio ${density}:1 — stays finite`, bodies.every(finite))
+  }
+}
+
+section('broad phase robustness')
+{
+  // A single wildly stretched AABB must not be allowed to insert itself into
+  // millions of hash cells. It should still be paired correctly.
+  const bp = new BroadPhase(0.1)
+  const aabb = Float64Array.from([
+    -5000, -5000, 5000, 5000, // item 0: absurdly large
+    0, 0, 0.2, 0.2,           // item 1: overlaps item 0
+    900, 900, 900.2, 900.2,   // item 2: overlaps item 0 only
+  ])
+  const t0 = performance.now()
+  bp.build(3, aabb, () => true)
+  const ms = performance.now() - t0
+  ok('an oversized AABB does not blow up the hash', ms < 500, `${ms.toFixed(1)} ms`)
+  const found = new Set<string>()
+  for (let i = 0; i < bp.pairs.length; i += 2) found.add(`${bp.pairs[i]}-${bp.pairs[i + 1]}`)
+  ok('the oversized item is still paired with both overlapping items', found.has('0-1') && found.has('0-2'), [...found].join(' '))
+
+  // A non-finite AABB must be skipped rather than hashed into NaN cells.
+  const bad = Float64Array.from([NaN, NaN, NaN, NaN, 0, 0, 1, 1])
+  bp.build(2, bad, () => true)
+  ok('a non-finite AABB is skipped without throwing', true)
+}
+
+section('resting energy')
+{
+  const world = new World()
+  world.params.gravity = 15
+  world.params.restitution = 0
+  const body = world.add(new SoftBody(disk(0, 3, 1.2, 20)))
+  run(world, 8.0)
+  let speed = 0
+  for (let i = 0; i < body.n; i++) speed = Math.max(speed, Math.hypot(body.v[i * 2], body.v[i * 2 + 1]))
+  ok('a settled body comes to rest (max |v| < 0.35)', speed < 0.35, `max |v| ${speed.toFixed(4)}`)
+}
+
+section('clusters')
+{
+  /**
+   * How far the body has departed from ANY rigid placement of its rest shape:
+   * fit one global rotation+translation and measure the leftover RMS error.
+   * Zero means the body only translated and rotated; large means it truly bent.
+   *
+   * This is the honest way to test bending. Sag of a cantilever tip is not — a
+   * globally matched body swings about the pin like a pendulum and moves just as
+   * far, without deforming at all.
+   */
+  function rigidResidual(b: SoftBody): number {
+    const one = makeCluster(Array.from({ length: b.n }, (_, i) => i), b.rest, b.mass)
+    const goal = new Float64Array(b.n * 2)
+    const goalW = new Float64Array(b.n)
+    matchCluster(one, b.x, b.mass, 0, goal, goalW)
+    let sum = 0
+    for (let i = 0; i < b.n; i++) {
+      sum += (goal[i * 2] / goalW[i] - b.x[i * 2]) ** 2 + (goal[i * 2 + 1] / goalW[i] - b.x[i * 2 + 1]) ** 2
+    }
+    return Math.sqrt(sum / b.n)
+  }
+
+  /** Cantilever: pin the left end, let gravity work on the free end. */
+  function cantileverBend(clusterFraction: number): number {
+    const world = new World()
+    world.params.gravity = 12
+    world.params.alpha = 1
+    world.params.damping = 0.5
+    world.bounds = { minX: -30, maxX: 30, minY: -30, maxY: 30 }
+    const beam = new SoftBody(box(0, 8, 8, 1.0, 16, 2), { clusterFraction, clusterOverlap: 0.5 })
+    world.add(beam)
+    for (let i = 0; i < beam.n; i++) if (beam.x[i * 2] < -3.6) beam.setPinned(i, true)
+    run(world, 3.0)
+    ok(`clusters ${clusterFraction || 'global'}: beam stays finite`, finite(beam))
+    return rigidResidual(beam)
+  }
+
+  const beam = new SoftBody(box(0, 8, 8, 1.0, 16, 2), { clusterFraction: 0.15 })
+  ok('local clusters were built', beam.clusters.length > 1, `${beam.clusters.length} clusters`)
+  {
+    // Every particle must belong to at least one cluster, or it would be free.
+    const seen = new Set<number>()
+    for (const c of beam.clusters) for (const i of c.idx) seen.add(i)
+    ok('every particle is covered by some cluster', seen.size === beam.n, `${seen.size}/${beam.n}`)
+  }
+  ok('global mode builds exactly one cluster', new SoftBody(box(0, 8, 8, 1, 16, 2)).clusters.length === 1)
+
+  const globalBend = cantileverBend(0)
+  const clusteredBend = cantileverBend(0.15)
+  console.log(`  · non-rigid deformation: global ${globalBend.toFixed(4)}, clustered ${clusteredBend.toFixed(4)}`)
+  ok('a globally matched cantilever stays essentially rigid', globalBend < 0.02, `residual ${globalBend.toFixed(4)}`)
+  ok('clusters let the cantilever actually bend', clusteredBend > globalBend * 5, `${clusteredBend.toFixed(4)} vs ${globalBend.toFixed(4)}`)
+}
+
+section('self collision')
+{
+  /**
+   * Drive the pinned ends of a thin beam together until it has to fold back over
+   * itself. This is a deliberately violent case — a strip crushed to a fraction of
+   * its length — so it is a test of robustness, not of fidelity.
+   */
+  function foldBeam(selfCollision: boolean) {
+    const world = new World()
+    world.params.selfCollision = selfCollision
+    world.params.gravity = 12
+    world.params.alpha = 0.5
+    const beam = new SoftBody(box(0, 6, 10, 0.5, 30, 1), { clusterFraction: 0.08 })
+    world.add(beam)
+
+    const ends: number[] = []
+    for (let i = 0; i < beam.n; i++) if (Math.abs(beam.x[i * 2]) > 4.6) ends.push(i)
+    for (const i of ends) beam.setPinned(i, true)
+
+    let selfContacts = 0
+    let escape = -Infinity
+    const b = world.bounds
+    for (let s = 0; s < 300; s++) {
+      const t = Math.min(1, s / 120)
+      for (const i of ends) beam.x[i * 2] = Math.sign(beam.x[i * 2] || 1) * (5 - 4.4 * t)
+      world.step(1 / 60)
+      const list = world.contacts
+      for (let c = 0; c < world.contactTotal; c++) {
+        if (list[c].bj >= 0 && list[c].bi === list[c].bj) selfContacts++
+      }
+      for (let i = 0; i < beam.n; i++) {
+        escape = Math.max(
+          escape,
+          b.minX - beam.x[i * 2], beam.x[i * 2] - b.maxX,
+          b.minY - beam.x[i * 2 + 1], beam.x[i * 2 + 1] - b.maxY,
+        )
+      }
+    }
+    return { selfContacts, escape, body: beam }
+  }
+
+  const on = foldBeam(true)
+  const off = foldBeam(false)
+  console.log(`  \u00b7 self contacts: on ${on.selfContacts}, off ${off.selfContacts}`)
+  ok('a folded beam generates self contacts', on.selfContacts > 0, `${on.selfContacts}`)
+  ok('disabling self collision suppresses them entirely', off.selfContacts === 0, `${off.selfContacts}`)
+  ok('self collision stays finite under a violent fold', finite(on.body))
+  ok('a violent fold never leaves the world', on.escape <= 1e-9, `escape ${on.escape.toFixed(4)}`)
+}
+
+section('mouse grab')
+{
+  const world = new World()
+  world.params.gravity = 0
+  const body = world.add(new SoftBody(disk(0, 5, 1, 16)))
+  world.grab = { body, particle: 1, x: 4, y: 8 }
+  run(world, 1.5)
+  const d = Math.hypot(body.x[1 * 2] - 4, body.x[1 * 2 + 1] - 8)
+  ok('a grabbed particle tracks the cursor', d < 0.1, `distance ${d.toFixed(3)}`)
+  ok('the rest of the body follows it', finite(body))
+  const com = { x: 0, y: 0 }
+  body.centreOfMass(com)
+  ok('the whole body is dragged along', com.x > 2 && com.y > 6, `com (${com.x.toFixed(2)}, ${com.y.toFixed(2)})`)
+}
+
+section('performance')
+{
+  const world = new World()
+  for (let i = 0; i < 24; i++) {
+    world.add(new SoftBody(disk(-8 + (i % 8) * 2.2, 2 + Math.floor(i / 8) * 2.6, 0.9, 16)))
+  }
+  run(world, 1.0) // settle, then measure
+  const t0 = performance.now()
+  run(world, 1.0)
+  const ms = (performance.now() - t0) / 60
+  let tris = 0
+  for (const b of world.bodies) tris += b.tris.length / 3
+  console.log(`  · 24 bodies / ${tris} triangles: ${ms.toFixed(2)} ms per frame`)
+  ok('24 bodies run comfortably under a 16 ms frame budget', ms < 16, `${ms.toFixed(2)} ms`)
+}
+
+console.log(`\n${checks - failures}/${checks} checks passed`)
+if (failures > 0) process.exit(1)
