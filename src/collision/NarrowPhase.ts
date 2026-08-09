@@ -112,13 +112,31 @@ export interface PointHit {
 const scratchHit: PointHit = { hit: false, nx: 0, ny: 0, depth: 0, w0: 0, w1: 0, w2: 0 }
 
 /**
- * Is the point inside triangle (a, b, c)? If so, report the shortest way out:
- * the nearest edge, its outward normal, the depth, and the barycentric weights of
- * the projected exit point (the third weight is zero — the anchor sits on an edge).
+ * Is the point inside triangle (a, b, c)? If so, report the way out: a BOUNDARY
+ * edge of the body, its
+ * outward normal, the depth, and the barycentric weights of the exit point (the
+ * third weight is zero — the anchor sits on an edge).
+ *
+ * Which edge is not simply the nearest one. Near a corner, the geometrically
+ * closest edge is often a SIDE face, and pushing out through it sends the
+ * particle sideways. On a stack of boxes that is fatal: roughly half the contact
+ * normals came out horizontal, and the tower walked itself apart and upward
+ * instead of settling.
+ *
+ * Only boundary edges count. An edge shared with the neighbouring triangle is
+ * interior, and pushing a particle onto one leaves it inside the body — see
+ * buildBoundaryMask for what that did to a stack of boxes.
+ *
+ * Among the boundary edges, when the particle is moving, prefer one whose normal opposes
+ * that motion — the face it actually came in through. `mvx, mvy` is the
+ * particle's motion relative to the triangle over this substep. When there is no
+ * meaningful motion the particle is resting, penetration is shallow, and the
+ * nearest edge is the face it entered anyway, so the plain heuristic is used.
  */
 export function pointInTriangle(
   px: number, py: number,
   ax: number, ay: number, bx: number, by: number, cx: number, cy: number,
+  mvx = 0, mvy = 0, boundaryMask = 7,
 ): PointHit {
   const out = scratchHit
   out.hit = false
@@ -133,19 +151,34 @@ export function pointInTriangle(
   // Winding sign: the triangle may have inverted while the body deformed.
   const sign = d0 + d1 + d2 >= 0 ? 1 : -1
 
-  let best = Infinity
-  let bestEdge = 0
   const ds = [d0, d1, d2]
-  const lens = [Math.hypot(bx - ax, by - ay), Math.hypot(cx - bx, cy - by), Math.hypot(ax - cx, ay - cy)]
+  const ex = [bx - ax, cx - bx, ax - cx]
+  const ey = [by - ay, cy - by, ay - cy]
+  const lens = [Math.hypot(ex[0], ey[0]), Math.hypot(ex[1], ey[1]), Math.hypot(ex[2], ey[2])]
+
+  let best = Infinity
+  let bestEdge = -1
+  let opposed = Infinity
+  let opposedEdge = -1
+  const moving = mvx * mvx + mvy * mvy > 1e-12
+
+  // A fully interior triangle has no real exit; fall back to any edge there.
+  const mask = boundaryMask === 0 ? 7 : boundaryMask
+
   for (let e = 0; e < 3; e++) {
     if (lens[e] < EPS) continue
+    if ((mask & (1 << e)) === 0) continue // interior edge: not a way out
     const dist = Math.abs(ds[e]) / lens[e]
-    if (dist < best) {
-      best = dist
-      bestEdge = e
-    }
+    if (dist < best) { best = dist; bestEdge = e }
+    if (!moving) continue
+    // outward normal of this edge, same convention as the exit normal below
+    const nx = (sign * ey[e]) / lens[e]
+    const ny = (-sign * ex[e]) / lens[e]
+    // normal opposes the motion => this is the face the particle came in through
+    if (nx * mvx + ny * mvy < 0 && dist < opposed) { opposed = dist; opposedEdge = e }
   }
-  if (!isFinite(best)) return out
+  if (opposedEdge >= 0) { bestEdge = opposedEdge; best = opposed }
+  if (bestEdge < 0 || !isFinite(best)) return out
 
   // Endpoints of the nearest edge.
   const ex0 = bestEdge === 0 ? ax : bestEdge === 1 ? bx : cx

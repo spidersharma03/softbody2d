@@ -5,6 +5,7 @@ import {
 } from '../collision/NarrowPhase'
 import { solveContactPositions, solveContactVelocities } from '../collision/ContactSolver'
 import { solveArea } from './AreaConstraint'
+import { solveStretchLimits } from './StretchLimit'
 import { DistanceKind, DistanceSet, type DistanceOptions } from './constraints/DistanceSet'
 import { ParticlePool } from './ParticlePool'
 import { matchCluster } from './ShapeMatcher'
@@ -26,6 +27,15 @@ export interface WorldParams {
   /** velocity damping, per second */
   damping: number
   selfCollision: boolean
+  /**
+   * Hard bounds on how far a triangulation edge may stretch or compress,
+   * as a multiple of its rest length. These are inequality limits, inactive in
+   * normal operation, and they do NOT add stiffness — they exist so that a body
+   * with almost no shape-matching stiffness still cannot be shredded into
+   * spikes by contacts. Set maxStretch to 0 to disable.
+   */
+  maxStretch: number
+  minStretch: number
 }
 
 export interface Bounds {
@@ -57,6 +67,23 @@ export class World {
    * not, and both become slingshots at the full budget — velocity is Δx/h, so a
    * whole cell per substep is already ~190 units/s.
    */
+  /**
+   * Fraction of a contact's penetration removed per projection.
+   *
+   * Resolving penetration in full each substep is what breaks stacks. Velocity is
+   * derived as Δx/h, so a positional shove of 0.26 becomes 125 units/s of real
+   * kinetic energy — energy that was never in the system. In a stack the shoves
+   * from many contacts compound, penetration grows rather than shrinks, and the
+   * pile launches itself: total energy measured 309 → 1091 with restitution and
+   * friction both at zero, so the velocity pass was not even involved.
+   *
+   * Removing only a fraction per projection (Baumgarte-style relaxation) still
+   * clears 1 − (1 − r)^(substeps × iterations) of the error per frame — 96% at
+   * r = 0.35 with eight substeps — while keeping each individual Δx small enough
+   * that Δx/h stays physical.
+   */
+  static readonly CONTACT_RELAXATION = 0.35
+
   static readonly GRAB_BUDGET = 0.25
   static readonly CONSTRAINT_BUDGET = 0.5
 
@@ -80,6 +107,8 @@ export class World {
     friction: 0.4,
     damping: 0.15,
     selfCollision: true,
+    maxStretch: 1.6,
+    minStretch: 0.4,
   }
 
   grab: Grab | null = null
@@ -97,6 +126,8 @@ export class World {
   private triIdx = new Uint32Array(0)
   private triAABB = new Float64Array(0)
   private triDegenerate = new Uint8Array(0)
+  /** per-triangle boundary-edge mask, mirrored from each body */
+  private triBoundary = new Uint8Array(0)
   /**
    * Triangle pairs that may never self-collide, keyed as i*triCount + j (i < j).
    *
@@ -124,6 +155,16 @@ export class World {
 
   /** contacts touching each particle this substep, by flat pool index */
   private contactLoad = new Int32Array(0)
+  /**
+   * Positional correction applied to each particle by contacts this substep.
+   *
+   * Velocity is derived as Δx/h, which silently turns penetration recovery into
+   * real kinetic energy: a 0.26 shove becomes 125 units/s that was never in the
+   * system. In a stack those shoves compound and the pile launches itself.
+   * Subtracting this from Δx before dividing by h keeps the push-out purely
+   * geometric — separation speed then comes from restitution, where it belongs.
+   */
+  private contactPush = new Float64Array(0)
 
   private mtv = { nx: 0, ny: 0, depth: 0 }
   private near = { dist: 0, w0: 0, w1: 0, w2: 0 }
@@ -220,6 +261,7 @@ export class World {
     this.triIdx = new Uint32Array(count * 3)
     this.triAABB = new Float64Array(count * 4)
     this.triDegenerate = new Uint8Array(count)
+    this.triBoundary = new Uint8Array(count)
 
     let t = 0
     let edgeSum = 0
@@ -251,6 +293,7 @@ export class World {
         // can leave slivers. Their edge normals are numerical noise, so they are
         // excluded from collision rather than allowed to emit garbage contacts.
         this.triDegenerate[t] = restArea < rad * rad * 1e-3 ? 1 : 0
+        this.triBoundary[t] = b.triBoundary[k / 3]
         t++
       }
     }
@@ -402,9 +445,23 @@ export class World {
     for (let k = 0; k < 3; k++) {
       const pi = this.triIdx[ta * 3 + k]
       if (bodyA.invMass[pi] === 0) continue
+      // Motion of this particle relative to the triangle over the substep. It
+      // tells the exit test which face the particle actually came in through.
+      const pv = pi * 2
+      let mvx = bodyA.x[pv] - bodyA.prev[pv]
+      let mvy = bodyA.x[pv + 1] - bodyA.prev[pv + 1]
+      const j0 = this.triIdx[tb * 3], j1 = this.triIdx[tb * 3 + 1], j2 = this.triIdx[tb * 3 + 2]
+      mvx -= ((bodyB.x[j0 * 2] - bodyB.prev[j0 * 2]) +
+              (bodyB.x[j1 * 2] - bodyB.prev[j1 * 2]) +
+              (bodyB.x[j2 * 2] - bodyB.prev[j2 * 2])) / 3
+      mvy -= ((bodyB.x[j0 * 2 + 1] - bodyB.prev[j0 * 2 + 1]) +
+              (bodyB.x[j1 * 2 + 1] - bodyB.prev[j1 * 2 + 1]) +
+              (bodyB.x[j2 * 2 + 1] - bodyB.prev[j2 * 2 + 1])) / 3
+
       const hit = pointInTriangle(
         A[k * 2], A[k * 2 + 1],
         B[0], B[1], B[2], B[3], B[4], B[5],
+        mvx, mvy, this.triBoundary[tb],
       )
       if (!hit.hit) continue
 
@@ -484,6 +541,8 @@ export class World {
     const n = this.particles.count
     if (this.contactLoad.length < n) this.contactLoad = new Int32Array(n * 2)
     this.contactLoad.fill(0, 0, n)
+    if (this.contactPush.length < n * 2) this.contactPush = new Float64Array(n * 4)
+    this.contactPush.fill(0, 0, n * 2)
     for (let i = 0; i < this.contactCount; i++) {
       const c = this.contactPool[i]
       this.contactLoad[this.bodies[c.bi].base + c.pi]++
@@ -624,19 +683,25 @@ export class World {
         // immediately torn apart by each body pulling toward its own rest pose.
         this.distance.solve(this.particles, h, cflStep * World.CONSTRAINT_BUDGET)
         for (const b of this.bodies) {
+          // Structural floor first: an edge that has been pulled to five times its
+          // length is not something the area constraint can sensibly reason about.
+          if (p.maxStretch > 0) {
+            solveStretchLimits(b, p.maxStretch, p.minStretch, cflStep)
+          }
           solveArea(b.x, b.invMass, b.outline, b.restArea, p.areaStiffness, p.pressure)
         }
         this.solveGrab(cflStep * World.GRAB_BUDGET)
         // Contacts last: they must win over shape matching.
-        solveContactPositions(this.bodies, this.contactPool, this.contactCount, maxCorrection, this.contactLoad)
+        solveContactPositions(this.bodies, this.contactPool, this.contactCount, maxCorrection, this.contactLoad, World.CONTACT_RELAXATION, this.contactPush)
       }
 
       const invH = 1 / h
       for (const b of this.bodies) {
         for (let i = 0; i < b.n; i++) {
           if (b.invMass[i] === 0) continue
-          let vx = (b.x[i * 2] - b.prev[i * 2]) * invH
-          let vy = (b.x[i * 2 + 1] - b.prev[i * 2 + 1]) * invH
+          const g = (b.base + i) * 2
+          let vx = (b.x[i * 2] - b.prev[i * 2] - this.contactPush[g]) * invH
+          let vy = (b.x[i * 2 + 1] - b.prev[i * 2 + 1] - this.contactPush[g + 1]) * invH
           // CFL-style speed limit: a particle that crosses more than one broad-phase
           // cell per substep can tunnel through geometry the broad phase never paired.
           // The same cap stops a runaway contact from compounding frame over frame.

@@ -141,7 +141,28 @@ Five explosion sources were found and fixed; each has a regression test under
    triangles was corrected sixteen times and launched. Corrections are now divided
    by the busiest particle in the contact, with both sides scaled by the same
    factor so momentum is still conserved.
-5. **Self-collision on adjacent material.** Two triangles near each other in space
+5. **No structural constraint independent of α.** Shape matching is the only
+   thing holding a mesh together, and its strength *is* α — so α = 5% does not
+   merely soften a body, it removes almost all of its internal structure while
+   contacts keep acting at full strength. In a 19-body pile the worst
+   triangulation edge reached **106× its rest length**. No clamp fixes this: the
+   failure is thousands of tiny inconsistent corrections accumulating, not one
+   oversized step, and a tighter clamp only makes bodies less able to respond to
+   contacts. It needed a missing constraint — inequality limits on edge length
+   (`maxStretch`/`minStretch`), inactive in normal use (a healthy body runs at
+   1.04×) so they add no stiffness.
+6. **Contacts exiting through interior edges.** Particle-vs-triangle push-out
+   chose the nearest edge, which is often shared with the neighbouring triangle —
+   so the particle stayed inside the body, got pushed again next substep, and the
+   body walked sideways. 68% of a stack's contacts were resolving this way. Only
+   boundary edges are valid exits now.
+7. **Penetration recovery manufacturing energy.** Velocity is derived as Δx/h,
+   which turns a positional push-out into real kinetic energy — a 0.26 shove
+   becomes 125 units/s. A settling stack's total energy grew 309 → 1091 with
+   restitution and friction both zero. Contact corrections are now relaxed
+   (Baumgarte-style) and subtracted from Δx before dividing by h, so separation
+   speed comes from restitution where it belongs. Energy is now flat to 1.04×.
+8. **Self-collision on adjacent material.** Two triangles near each other in space
    are not necessarily a fold. Self collision now requires separation measured in
    triangle *hops along the mesh*. The hop graph must be built on shared **edges**:
    ear clipping leaves one vertex shared by many triangles, so a vertex graph has
@@ -166,6 +187,12 @@ rather than hiding them.
   shape matching, area, distance constraints, contacts — conserves the centre of
   mass exactly. The CFL clamp does not, by design. `world.stats.clamped` reports
   when it engages; it stays at zero in ordinary scenes, and the tests assert that.
+- **Tall stacks slump.** A stack of four or more boxes settles rather than
+  standing: it comes fully to rest and manufactures no energy, but the boxes
+  spread out instead of staying stacked. This is the classic position-based
+  stacking weakness — contact forces have to propagate down the pile through one
+  Gauss-Seidel sweep per substep, and more iterations do not fix it. Warm-started
+  contacts or shock propagation would; neither is implemented.
 - **Very soft bodies fold.** Below roughly α = 0.1, or with small clusters, or at
   low `pressure` on a shape with thin features, a body can fold far enough that its
   outline crosses itself. Self collision resolves triangle overlap but cannot

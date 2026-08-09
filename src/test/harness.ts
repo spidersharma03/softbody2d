@@ -934,6 +934,135 @@ section('stability guards')
   }
 }
 
+section('low stiffness and stacking')
+{
+  // The engine's ONLY structural constraint is shape matching, whose strength is
+  // exactly α. Turning α down to 5% therefore does not just soften a body, it
+  // removes almost all of its internal structure while contacts keep acting at
+  // full strength. Before the edge limits the worst triangulation edge in a
+  // 19-body pile reached 106x its rest length and 18 of 19 bodies were shredded.
+  //
+  // No clamp fixes that: the failure is thousands of tiny inconsistent
+  // corrections accumulating, not one oversized step. It needed a constraint.
+  function pile(alpha: number, iterations: number, maxStretch: number) {
+    const world = new World()
+    world.params.alpha = alpha
+    world.params.iterations = iterations
+    world.params.maxStretch = maxStretch
+    const makers = [
+      (x: number, y: number) => disk(x, y, 1.1, 20),
+      (x: number, y: number) => box(x, y, 2.0, 1.4, 5, 4),
+      (x: number, y: number) => regular(x, y, 1.1, 6),
+      (x: number, y: number) => lobed(x, y, 1.1, 2, 0.34, 26),
+      (x: number, y: number) => blob(x, y, 1.1, 24, 0.24),
+      (x: number, y: number) => biped(x, y, 1.2),
+    ]
+    const bodies: SoftBody[] = []
+    // 19 bodies, biped included: the configuration that actually reproduced the
+    // shredding. A smaller, lighter pile never loads the meshes hard enough.
+    for (let i = 0; i < 19; i++) {
+      bodies.push(world.add(new SoftBody(makers[i % makers.length](-7 + (i % 6) * 2.6, 2 + Math.floor(i / 6) * 3.0))))
+    }
+    run(world, 12)
+    let worst = 1
+    for (const b of bodies) {
+      for (let e = 0; e < b.edges.length; e += 2) {
+        const i = b.edges[e], j = b.edges[e + 1]
+        const r = b.edgeRest[e / 2]
+        if (r < 1e-9) continue
+        worst = Math.max(worst, Math.hypot(b.x[i * 2] - b.x[j * 2], b.x[i * 2 + 1] - b.x[j * 2 + 1]) / r)
+      }
+    }
+    return { worst, bodies }
+  }
+
+  const limited = pile(0.05, 4, 1.6)
+  const unlimited = pile(0.05, 4, 0)
+  console.log(`  · worst edge stretch at α=0.05: limits on ${limited.worst.toFixed(2)}x, off ${unlimited.worst.toFixed(2)}x`)
+  ok('edge limits hold a very soft pile together', limited.worst < 2.0, `${limited.worst.toFixed(2)}x`)
+  ok('… and they are what does it (off ⇒ far worse)', unlimited.worst > limited.worst * 2, `${unlimited.worst.toFixed(2)}x`)
+  ok('a very soft pile stays finite', limited.bodies.every(finite))
+
+  // Limits are INEQUALITIES: a normal body never touches them, so they add no
+  // stiffness. A healthy body runs at about 1.04x.
+  {
+    const world = new World()
+    const b = world.add(new SoftBody(disk(0, 5, 1.2, 20)))
+    run(world, 5)
+    let worst = 1
+    for (let e = 0; e < b.edges.length; e += 2) {
+      const i = b.edges[e], j = b.edges[e + 1]
+      worst = Math.max(worst, Math.hypot(b.x[i * 2] - b.x[j * 2], b.x[i * 2 + 1] - b.x[j * 2 + 1]) / b.edgeRest[e / 2])
+    }
+    ok('a healthy body never reaches its stretch limit', worst < 1.2, `${worst.toFixed(3)}x`)
+  }
+
+  // Contacts must resolve onto BOUNDARY edges. An interior edge is shared with
+  // the neighbouring triangle, so pushing a particle there leaves it inside the
+  // body; it gets pushed again next substep, and the body walks sideways.
+  {
+    const world = new World()
+    const boxes: SoftBody[] = []
+    for (let i = 0; i < 4; i++) boxes.push(world.add(new SoftBody(box(0, 0.6 + i * 1.22, 2.2, 1.2, 5, 3))))
+    const interior = new Map<number, Set<number>>()
+    for (const b of boxes) {
+      const cnt = new Map<number, number>()
+      for (let t = 0; t < b.tris.length; t += 3) {
+        for (let e = 0; e < 3; e++) {
+          const i = b.tris[t + e], j = b.tris[t + ((e + 1) % 3)]
+          const k = Math.min(i, j) * 1e6 + Math.max(i, j)
+          cnt.set(k, (cnt.get(k) ?? 0) + 1)
+        }
+      }
+      const set = new Set<number>()
+      for (const [k, v] of cnt) if (v > 1) set.add(k)
+      interior.set(b.id, set)
+    }
+    let onInterior = 0, total = 0
+    for (let s = 0; s < 240; s++) {
+      world.step(1 / 60)
+      for (let c = 0; c < world.contactTotal; c++) {
+        const k = world.contacts[c]
+        if (k.bj < 0) continue
+        const ws = [k.w0, k.w1, k.w2], ts = [k.t0, k.t1, k.t2]
+        const nz: number[] = []
+        for (let q = 0; q < 3; q++) if (ws[q] > 1e-9) nz.push(ts[q])
+        if (nz.length !== 2) continue
+        total++
+        if (interior.get(world.bodies[k.bj].id)!.has(Math.min(nz[0], nz[1]) * 1e6 + Math.max(nz[0], nz[1]))) onInterior++
+      }
+    }
+    const pct = total > 0 ? (100 * onInterior) / total : 0
+    console.log(`  · contacts resolving onto an interior edge: ${pct.toFixed(1)}%`)
+    ok('contacts exit through boundary edges, not interior ones', pct < 15, `${pct.toFixed(1)}%`)
+  }
+
+  // Penetration recovery must not manufacture energy. With restitution and
+  // friction both zero, nothing in the step is allowed to add any.
+  {
+    const world = new World()
+    world.params.restitution = 0
+    world.params.friction = 0
+    const boxes: SoftBody[] = []
+    for (let i = 0; i < 4; i++) boxes.push(world.add(new SoftBody(box(0, 0.6 + i * 1.22, 2.2, 1.2, 5, 3))))
+    const energy = () => {
+      let e = 0
+      for (const b of boxes) {
+        for (let i = 0; i < b.n; i++) {
+          e += 0.5 * b.mass[i] * (b.v[i * 2] ** 2 + b.v[i * 2 + 1] ** 2)
+          e += b.mass[i] * world.params.gravity * b.x[i * 2 + 1]
+        }
+      }
+      return e
+    }
+    const start = energy()
+    let peak = start
+    for (let s = 0; s < 600; s++) { world.step(1 / 60); peak = Math.max(peak, energy()) }
+    console.log(`  · stack energy: start ${start.toFixed(0)}, peak ${peak.toFixed(0)} (${(peak / start).toFixed(2)}x)`)
+    ok('a settling stack does not manufacture energy', peak < start * 1.2, `${(peak / start).toFixed(2)}x`)
+  }
+}
+
 section('performance')
 {
   const world = new World()

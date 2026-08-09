@@ -52,7 +52,7 @@ function separation(bodies: SoftBody[], c: Contact): number {
  */
 export function solveContactPositions(
   bodies: SoftBody[], contacts: Contact[], count: number, maxCorrection: number,
-  load: Int32Array,
+  load: Int32Array, relaxation: number, push: Float64Array,
 ): void {
   for (let i = 0; i < count; i++) {
     const c = contacts[i]
@@ -68,9 +68,13 @@ export function solveContactPositions(
       if (wA === 0) continue
       // Walls stay uncapped and unaveraged: the plane is exact, and a particle
       // cannot be pressed into two opposing walls hard enough to matter.
-      A.x[c.pi * 2] -= sep * c.nx
-      A.x[c.pi * 2 + 1] -= sep * c.ny
-      c.lambdaN += -sep
+      const dx = -sep * c.nx * relaxation
+      const dy = -sep * c.ny * relaxation
+      A.x[c.pi * 2] += dx
+      A.x[c.pi * 2 + 1] += dy
+      push[(A.base + c.pi) * 2] += dx
+      push[(A.base + c.pi) * 2 + 1] += dy
+      c.lambdaN += -sep * relaxation
       continue
     }
 
@@ -86,22 +90,30 @@ export function solveContactPositions(
       load[A.base + c.pi],
       load[bb + c.t0], load[bb + c.t1], load[bb + c.t2],
     )
-    const lambda = (-sep / sum) / Math.max(1, busiest)
+    const lambda = ((-sep / sum) / Math.max(1, busiest)) * relaxation
     c.lambdaN += lambda
 
     if (wA > 0) {
-      A.x[c.pi * 2] += c.nx * lambda * wA
-      A.x[c.pi * 2 + 1] += c.ny * lambda * wA
+      const dx = c.nx * lambda * wA
+      const dy = c.ny * lambda * wA
+      A.x[c.pi * 2] += dx
+      A.x[c.pi * 2 + 1] += dy
+      push[(A.base + c.pi) * 2] += dx
+      push[(A.base + c.pi) * 2 + 1] += dy
     }
-    const push = (idx: number, w: number) => {
+    const shove = (idx: number, w: number) => {
       const im = B.invMass[idx]
       if (im === 0 || w === 0) return
-      B.x[idx * 2] -= c.nx * lambda * w * im
-      B.x[idx * 2 + 1] -= c.ny * lambda * w * im
+      const dx = -c.nx * lambda * w * im
+      const dy = -c.ny * lambda * w * im
+      B.x[idx * 2] += dx
+      B.x[idx * 2 + 1] += dy
+      push[(B.base + idx) * 2] += dx
+      push[(B.base + idx) * 2 + 1] += dy
     }
-    push(c.t0, c.w0)
-    push(c.t1, c.w1)
-    push(c.t2, c.w2)
+    shove(c.t0, c.w0)
+    shove(c.t1, c.w1)
+    shove(c.t2, c.w2)
   }
 }
 

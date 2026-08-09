@@ -2,6 +2,7 @@ import type { Shape } from '../geom/shapes'
 import { polygonArea } from './AreaConstraint'
 import type { ParticlePool } from './ParticlePool'
 import { makeCluster, type Cluster } from './ShapeMatcher'
+import { buildBoundaryMask, buildEdges } from './StretchLimit'
 
 export interface SoftBodyOptions {
   /** mass per unit area */
@@ -63,6 +64,12 @@ export class SoftBody {
   readonly tris: Uint32Array
   readonly restArea: number
 
+  /** unique triangulation edges and their rest lengths — see StretchLimit */
+  readonly edges: Uint32Array
+  readonly edgeRest: Float64Array
+  /** per-triangle 3-bit mask of which edges lie on the body's boundary */
+  readonly triBoundary: Uint8Array
+
   clusters: Cluster[] = []
   private clusterFraction: number
   private clusterOverlap: number
@@ -99,6 +106,13 @@ export class SoftBody {
     this.outline = Int32Array.from(outline)
 
     this.restArea = polygonArea(this.rest, this.outline)
+
+    // Unique mesh edges, for the stretch limits that keep a very soft body from
+    // being shredded by contacts. See StretchLimit.
+    const built = buildEdges(this.tris, this.rest)
+    this.edges = built.edges
+    this.edgeRest = built.edgeRest
+    this.triBoundary = buildBoundaryMask(this.tris)
 
     // Distribute mass by the triangle area each particle touches, so a hub
     // particle is not artificially light next to the dense outline ring.
