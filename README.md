@@ -7,7 +7,8 @@ dependencies.
 ```bash
 npm install
 npm run dev      # http://localhost:5173
-npm test         # headless solver checks
+npm test         # headless solver checks (132)
+npm run stress   # explosion hunter: sweeps parameters, shapes, drags, piles
 npm run build    # typecheck + production bundle
 ```
 
@@ -111,6 +112,42 @@ per substep: predict → narrow phase
              → v = Δx/h → restitution + friction
 ```
 
+## Stability
+
+`npm run stress` sweeps the parameter grid, every shape solo and in pairs, violent
+mouse drags, cluster settings and crowded piles, and reports anything that loses
+control. It distinguishes an **explosion** (non-finite state, a body launched or
+escaping, inverted, collapsed, or the CFL clamp firing repeatedly) from a **fold**
+(a soft body's outline crossing itself), because they have different causes.
+
+Five explosion sources were found and fixed; each has a regression test under
+"stability guards":
+
+1. **Mass spread.** Area-weighted mass gives sliver triangles almost no mass — the
+   biped reached 270:1 inside one body. Since every correction is weighted by
+   inverse mass, the area constraint moved the featherweights two orders of
+   magnitude further than their neighbours and dragged a leg through the body,
+   with no collision involved. Mass is now clamped to a bounded spread and
+   rescaled, so total mass is unchanged.
+2. **The linear-deformation goal.** Normalising `T` to unit determinant does *not*
+   bound it: the singular values become √k and 1/√k for condition number k, so a
+   body crushed to 1% of its height produced a goal stretching 10x, and 0.05%
+   produced 45x. Shape matching became a launcher at high β. The goal transform's
+   singular values are now clamped via a closed-form 2×2 SVD.
+3. **The mouse grab teleported.** An unbounded position jump becomes Δx/h of
+   velocity. Now capped to a fraction of the CFL step.
+4. **Contact stacking.** The solve is Gauss-Seidel, so each contact applies its
+   full correction in turn; a particle caught between sixteen overlapping
+   triangles was corrected sixteen times and launched. Corrections are now divided
+   by the busiest particle in the contact, with both sides scaled by the same
+   factor so momentum is still conserved.
+5. **Self-collision on adjacent material.** Two triangles near each other in space
+   are not necessarily a fold. Self collision now requires separation measured in
+   triangle *hops along the mesh*. The hop graph must be built on shared **edges**:
+   ear clipping leaves one vertex shared by many triangles, so a vertex graph has
+   huge degree and two hops swallowed the whole mesh, silently disabling self
+   collision entirely.
+
 ## Known limits
 
 These are properties of the method, not open bugs. The test suite pins them down
@@ -129,6 +166,12 @@ rather than hiding them.
   shape matching, area, distance constraints, contacts — conserves the centre of
   mass exactly. The CFL clamp does not, by design. `world.stats.clamped` reports
   when it engages; it stays at zero in ordinary scenes, and the tests assert that.
+- **Very soft bodies fold.** Below roughly α = 0.1, or with small clusters, or at
+  low `pressure` on a shape with thin features, a body can fold far enough that its
+  outline crosses itself. Self collision resolves triangle overlap but cannot
+  always prevent a thin limb passing through in a single step. This is the one
+  failure mode `npm run stress` still reports; it is not explosive, and bodies
+  recover when the load is removed.
 - **Contact corrections are capped** at roughly two triangle widths per projection,
   and particle speed is capped at one broad-phase cell per substep. Wall contacts are
   deliberately exempt from the correction cap — a plane normal is never ambiguous, so

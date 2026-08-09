@@ -133,7 +133,14 @@ export class DistanceSet implements ConstraintSet {
     }
   }
 
-  solve(pool: ParticlePool, h: number): void {
+  /**
+   * @param maxCorrection furthest one constraint may move a particle in a single
+   *   projection. A rigid constraint removes its entire error in one go, so a joint
+   *   created far from its rest length (or a body teleported away from one) becomes
+   *   a slingshot: the position jump turns into Δx/h of velocity. Capping spreads
+   *   the repair over a few substeps instead.
+   */
+  solve(pool: ParticlePool, h: number, maxCorrection: number): void {
     const x = pool.x
     const w = pool.invMass
     const invH2 = 1 / (h * h)
@@ -161,7 +168,10 @@ export class DistanceSet implements ConstraintSet {
       const ny = dy / len
 
       const at = this.compliance[i] * invH2
-      const dl = (-c - at * this.lambda[i]) / (wsum + at)
+      let dl = (-c - at * this.lambda[i]) / (wsum + at)
+      // dl is a Lagrange multiplier; dl * wsum is the distance the pair closes.
+      const move = Math.abs(dl) * wsum
+      if (move > maxCorrection) dl *= maxCorrection / move
       this.lambda[i] += dl
 
       if (wa > 0) {

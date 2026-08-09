@@ -1,6 +1,6 @@
 import { SoftBody } from './core/SoftBody'
 import { World } from './core/World'
-import { blob, box, disk, regular, type Shape } from './geom/shapes'
+import { biped, box, disk, lobed, regular, type Shape } from './geom/shapes'
 import { DebugDraw } from './render/DebugDraw'
 import { Renderer } from './render/Renderer'
 import { buttons, group, slider, toggle } from './ui/Controls'
@@ -32,7 +32,8 @@ function spawn(shape: Shape, colour = nextColour()): SoftBody {
 const rand = (a: number, b: number) => a + Math.random() * (b - a)
 
 function dropBall(): void { spawn(disk(rand(-6, 6), rand(9, 12), rand(0.8, 1.4), 20)) }
-function dropBlob(): void { spawn(blob(rand(-6, 6), rand(9, 12), rand(1.0, 1.5), 24, 0.26, rand(0, 6))) }
+function dropCreature(): void { spawn(biped(rand(-6, 6), rand(9, 12), rand(1.1, 1.6))) }
+function dropLumpy(): void { spawn(lobed(rand(-6, 6), rand(9, 12), rand(1.0, 1.5), Math.random() < 0.5 ? 2 : 3, rand(0.3, 0.42), 28, rand(0, 6))) }
 function dropBox(): void { spawn(box(rand(-6, 6), rand(9, 12), rand(1.6, 2.6), rand(1.2, 2.0), 5, 4)) }
 function dropPoly(): void { spawn(regular(rand(-6, 6), rand(9, 12), rand(1.0, 1.5), 5 + Math.floor(rand(0, 3)), rand(0, 3))) }
 
@@ -87,7 +88,7 @@ function resetScene(): void {
   world.clear()
   colourCursor = 0
   spawn(disk(-4.5, 3.0, 1.3, 22))
-  spawn(blob(0, 4.0, 1.5, 26, 0.24, 1.1))
+  spawn(biped(0, 4.2, 1.5))
   spawn(box(4.2, 3.0, 2.4, 1.6, 5, 4))
   spawn(regular(0, 9.0, 1.2, 6, 0.3))
   renderer.sync()
@@ -142,9 +143,10 @@ toggle(gDebug, 'Contacts', debug.flags.contacts, v => { debug.flags.contacts = v
 const gScene = group(controls, 'Scene')
 buttons(gScene, [
   { label: 'Ball', onClick: dropBall },
-  { label: 'Blob', onClick: dropBlob },
+  { label: 'Creature', onClick: dropCreature },
   { label: 'Box', onClick: dropBox },
   { label: 'Polygon', onClick: dropPoly },
+  { label: 'Lumpy', onClick: dropLumpy },
   { label: 'Rest shape', onClick: () => { for (const b of world.bodies) b.resetToRest() } },
   { label: 'Reset', onClick: resetScene },
   { label: 'Chain', onClick: chainScene },

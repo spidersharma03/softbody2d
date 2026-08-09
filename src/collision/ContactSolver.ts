@@ -39,9 +39,20 @@ function separation(bodies: SoftBody[], c: Contact): number {
  *   which for a deeply penetrating particle can be the wrong way out; without a cap,
  *   one such contact teleports a particle and the velocity update (Δx/h) turns that
  *   into an enormous velocity. Capping keeps a bad contact merely wrong, not explosive.
+ *
+ * @param load how many contacts touch each particle this substep, indexed by flat
+ *   pool index. Corrections are divided by the busiest particle in the contact.
+ *
+ *   Without this, constraints stack: the solve is Gauss-Seidel, so each contact
+ *   applies its FULL correction in turn, and a particle caught between sixteen
+ *   overlapping triangles gets corrected sixteen times and is launched. Scaling
+ *   by the contact load is the standard averaging fix. Both sides are scaled by
+ *   the SAME factor, so the correction stays equal and opposite and momentum is
+ *   still conserved.
  */
 export function solveContactPositions(
   bodies: SoftBody[], contacts: Contact[], count: number, maxCorrection: number,
+  load: Int32Array,
 ): void {
   for (let i = 0; i < count; i++) {
     const c = contacts[i]
@@ -55,6 +66,8 @@ export function solveContactPositions(
     // fully — capping here would let a diverging particle escape the world.
     if (c.bj < 0) {
       if (wA === 0) continue
+      // Walls stay uncapped and unaveraged: the plane is exact, and a particle
+      // cannot be pressed into two opposing walls hard enough to matter.
       A.x[c.pi * 2] -= sep * c.nx
       A.x[c.pi * 2 + 1] -= sep * c.ny
       c.lambdaN += -sep
@@ -68,7 +81,12 @@ export function solveContactPositions(
     const sum = wA + wB
     if (sum <= 1e-12) continue
 
-    const lambda = -sep / sum
+    const bb = B.base
+    const busiest = Math.max(
+      load[A.base + c.pi],
+      load[bb + c.t0], load[bb + c.t1], load[bb + c.t2],
+    )
+    const lambda = (-sep / sum) / Math.max(1, busiest)
     c.lambdaN += lambda
 
     if (wA > 0) {

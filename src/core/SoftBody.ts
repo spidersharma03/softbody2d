@@ -31,6 +31,13 @@ let nextId = 1
  * directly. Views must be refreshed whenever the pool reallocates.
  */
 export class SoftBody {
+  /**
+   * Bounds on how far a single particle's mass may sit from the body mean.
+   * See the mass distribution in the constructor for why this matters.
+   */
+  static readonly MASS_SPREAD_MIN = 0.25
+  static readonly MASS_SPREAD_MAX = 4
+
   readonly id = nextId++
   readonly n: number
   readonly color: number
@@ -79,10 +86,19 @@ export class SoftBody {
     this.goal = new Float64Array(this.n * 2)
     this.goalW = new Float64Array(this.n)
     this.pinned = new Uint8Array(this.n)
-    this.outline = Int32Array.from(shape.outline)
     this.tris = Uint32Array.from(shape.tris)
 
-    this.restArea = Math.abs(polygonArea(this.rest, this.outline))
+    // Normalise the outline to counter-clockwise. The area constraint compares a
+    // SIGNED shoelace area against a positive rest area, so a clockwise outline
+    // would report an error of −2A every step and try to turn the body inside out.
+    // Round shapes are wound correctly by construction; a hand-authored outline
+    // (the biped, say) is one sign slip away from that, so enforce it here rather
+    // than trusting every shape author. Triangles are unaffected by outline order.
+    const outline = Array.from(shape.outline)
+    if (polygonArea(this.rest, outline) < 0) outline.reverse()
+    this.outline = Int32Array.from(outline)
+
+    this.restArea = polygonArea(this.rest, this.outline)
 
     // Distribute mass by the triangle area each particle touches, so a hub
     // particle is not artificially light next to the dense outline ring.
@@ -97,10 +113,31 @@ export class SoftBody {
       this.restMass[b] += m
       this.restMass[c] += m
     }
-    const floor = (this.restArea * density) / (this.n * 100)
+    // Bound the spread of particle masses within a body.
+    //
+    // Area-weighted mass is physically right for a uniform-density body, but ear
+    // clipping a thin limb produces sliver triangles, and the particles on them
+    // end up with almost no mass. The biped reached 270:1 inside a single body.
+    // Every position-based correction is weighted by INVERSE mass, so a ratio
+    // like that lets the area constraint move the featherweight particles two
+    // orders of magnitude further than their neighbours — enough to drag a leg
+    // through the body and leave the outline self-intersecting, with no collision
+    // involved at all.
+    //
+    // Clamping the spread and rescaling keeps the body's total mass exactly
+    // `area x density`, so gravity and momentum are unaffected; only the internal
+    // distribution is made solvable.
+    const total = this.restArea * density
+    const mean = total / this.n
+    const lo = mean * SoftBody.MASS_SPREAD_MIN
+    const hi = mean * SoftBody.MASS_SPREAD_MAX
+    let sum = 0
     for (let i = 0; i < this.n; i++) {
-      if (this.restMass[i] < floor) this.restMass[i] = floor
+      this.restMass[i] = Math.min(hi, Math.max(lo, this.restMass[i]))
+      sum += this.restMass[i]
     }
+    const renorm = sum > 0 ? total / sum : 1
+    for (let i = 0; i < this.n; i++) this.restMass[i] *= renorm
 
     this.clusterFraction = opts.clusterFraction ?? 0
     this.clusterOverlap = opts.clusterOverlap ?? 0.5

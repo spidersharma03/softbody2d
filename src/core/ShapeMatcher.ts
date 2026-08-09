@@ -66,6 +66,60 @@ export function makeCluster(idx: ArrayLike<number>, rest: ArrayLike<number>, mas
 }
 
 /**
+ * The most a goal transform may stretch the rest shape along any axis. Beyond
+ * this the goal stops chasing an extreme deformation, which is exactly when it
+ * would otherwise become a launcher.
+ */
+export const MAX_GOAL_STRETCH = 2
+
+/** scratch for the goal transform, row-major [m00, m01, m10, m11] */
+const T = new Float64Array(4)
+
+/**
+ * Clamp the singular values of a 2×2 matrix into [1/limit, limit].
+ *
+ * Uses the closed-form 2×2 SVD: write M in terms of
+ *   e = (m₀₀+m₁₁)/2, f = (m₀₀−m₁₁)/2, g = (m₁₀+m₀₁)/2, h = (m₁₀−m₀₁)/2
+ * then σ₁ = √(e²+h²) + √(f²+g²) and σ₂ = √(e²+h²) − √(f²+g²), with the two
+ * rotations recovered from atan2(g, f) and atan2(h, e). Clamping σ and
+ * rebuilding bounds the transform in every direction, not just in area.
+ */
+export function clampStretch(m: Float64Array, limit: number): void {
+  // Writing M = R(φ)·diag(σ₁,σ₂)·R(θ)ᵀ and expanding gives
+  //   e = (σ₁+σ₂)/2 · cos(φ−θ)      h = (σ₁+σ₂)/2 · sin(φ−θ)
+  //   f = (σ₁−σ₂)/2 · cos(φ+θ)      g = (σ₁−σ₂)/2 · sin(φ+θ)
+  // so the singular values and both angles fall straight out of two hypots and
+  // two atan2s.
+  const e = (m[0] + m[3]) * 0.5
+  const f = (m[0] - m[3]) * 0.5
+  const g = (m[2] + m[1]) * 0.5
+  const h = (m[2] - m[1]) * 0.5
+
+  const q = Math.hypot(e, h) // (σ₁+σ₂)/2
+  const r = Math.hypot(f, g) // (σ₁−σ₂)/2
+  const s1 = q + r
+  const s2 = q - r
+
+  const lo = 1 / limit
+  if (s1 <= limit && s2 >= lo) return // already inside the band, leave it alone
+
+  const c1 = Math.min(limit, Math.max(lo, s1))
+  const c2 = Math.min(limit, Math.max(lo, s2))
+
+  const diff = Math.atan2(h, e) // φ − θ
+  const sum = Math.atan2(g, f)  // φ + θ
+  const phi = (sum + diff) * 0.5
+  const theta = (sum - diff) * 0.5
+  const cp = Math.cos(phi), sp = Math.sin(phi)
+  const ct = Math.cos(theta), st = Math.sin(theta)
+
+  m[0] = c1 * cp * ct + c2 * sp * st
+  m[1] = c1 * cp * st - c2 * sp * ct
+  m[2] = c1 * sp * ct - c2 * cp * st
+  m[3] = c1 * sp * st + c2 * cp * ct
+}
+
+/**
  * Match one cluster against the current positions and accumulate goal positions.
  *
  * @param beta blend toward the linear-deformation goal (0 = pure rotation/rigid,
@@ -133,15 +187,27 @@ export function matchCluster(
     let t01 = a00 * i01 + a01 * i11
     let t10 = a10 * i00 + a11 * i10
     let t11 = a10 * i01 + a11 * i11
-    // Normalise to unit determinant so the linear goal preserves area.
+
+    // Normalise to unit determinant so the linear goal preserves area. A negative
+    // determinant means the best fit is a reflection; that goal would turn the
+    // body inside out, so fall back to the pure rotation instead.
     const det = t00 * t11 - t01 * t10
-    if (det > 1e-9) {
+    if (det > 1e-12 && Number.isFinite(det)) {
       const s = 1 / Math.sqrt(det)
-      t00 *= s; t01 *= s; t10 *= s; t11 *= s
-      g00 = beta * t00 + (1 - beta) * co
-      g01 = beta * t01 + (1 - beta) * -si
-      g10 = beta * t10 + (1 - beta) * si
-      g11 = beta * t11 + (1 - beta) * co
+      T[0] = t00 * s; T[1] = t01 * s; T[2] = t10 * s; T[3] = t11 * s
+
+      // Unit determinant alone does NOT bound the transform. After normalising,
+      // the singular values are √k and 1/√k where k is the condition number of
+      // the fit, so a body crushed to 1% of its height produces a goal that
+      // stretches by 10x, and one crushed to 0.05% by 45x. Shape matching then
+      // hurls the particles outward and the body explodes. Clamping the singular
+      // values bounds how far the goal can ever pull, in every direction at once.
+      clampStretch(T, MAX_GOAL_STRETCH)
+
+      g00 = beta * T[0] + (1 - beta) * co
+      g01 = beta * T[1] + (1 - beta) * -si
+      g10 = beta * T[2] + (1 - beta) * si
+      g11 = beta * T[3] + (1 - beta) * co
     }
   }
 

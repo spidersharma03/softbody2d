@@ -59,8 +59,12 @@ export interface ConstraintSet {
   /** Clear accumulated XPBD multipliers. Called once at the start of each substep. */
   reset(): void
 
-  /** One Gauss-Seidel sweep over the whole set. */
-  solve(pool: ParticlePool, h: number): void
+  /**
+   * One Gauss-Seidel sweep over the whole set.
+   * @param maxCorrection furthest a single projection may move a particle; keeps a
+   *   badly violated constraint from becoming a slingshot via Δx/h.
+   */
+  solve(pool: ParticlePool, h: number, maxCorrection: number): void
 
   /**
    * Re-resolve particle references after the pool has been rebuilt.

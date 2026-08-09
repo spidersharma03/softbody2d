@@ -986,6 +986,16 @@ t₂       −= n · λ · w₂ · invMass[t₂]</pre>
   <p><strong>Clamping velocity by rewriting position.</strong> If you clamp the speed and then recompute position from it, you undo the contact resolution that produced the large movement in the first place — shoving an escaping particle right back out through the wall. Clamp the velocity; leave the position where the solver put it.</p>
 </div>
 
+<div class="callout gotcha">
+  <span class="tag">Five ways this engine exploded</span>
+  <p>Every one was found by a sweep that runs the parameter grid, every shape, violent drags and crowded piles, and flags anything that loses control. None were guessable from reading the code.</p>
+  <p><strong>1. Mass spread.</strong> Area-weighted mass gives sliver triangles almost nothing. A two-legged body reached 270:1 <em>inside itself</em>. Corrections are weighted by INVERSE mass, so the area constraint moved the featherweights a hundred times further than their neighbours and dragged a leg through the body, with no collision involved at all.</p>
+  <p><strong>2. Unit determinant does not mean bounded.</strong> Normalising the linear goal to preserve area leaves singular values √k and 1/√k for condition number k. A body crushed to 1% of its height produced a goal stretching it tenfold. Shape matching became a launcher. Clamping the singular values fixes it.</p>
+  <p><strong>3. The mouse grab teleported.</strong> Any unbounded position jump becomes Δx/h of velocity.</p>
+  <p><strong>4. Contacts stacked.</strong> Gauss-Seidel applies each correction in full, in turn. A particle caught between sixteen overlapping triangles was corrected sixteen times and launched. Dividing by the contact load fixes it — scaling both sides equally, so momentum still balances.</p>
+  <p><strong>5. Self collision measured the wrong distance.</strong> Near in space is not a fold; near in the <em>material</em> is. Gating on triangle hops fixed the noise, but the hop graph has to be built on shared EDGES: ear clipping leaves one vertex shared by a dozen triangles, so a vertex graph has enormous degree and two hops swallowed the entire mesh, silently switching self collision off.</p>
+</div>
+
 <p>Finally, containment is enforced as a hard invariant after each frame. The contact solver still does the real work — it is what gives walls friction and bounce — but it is an iterative solver, and under a punishing mass ratio a single pass can leave a particle outside. The world is a closed box, so that is made true by construction rather than hoped for.</p>
 
 <!-- ==================== 8 ==================== -->

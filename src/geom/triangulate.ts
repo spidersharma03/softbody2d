@@ -7,7 +7,7 @@
  */
 
 /** Signed area of the polygon described by `indices` into the flat `pts` array. */
-export function signedArea(pts: ArrayLike<number>, indices: number[]): number {
+export function signedArea(pts: ArrayLike<number>, indices: ArrayLike<number>): number {
   let a = 0
   for (let i = 0, n = indices.length; i < n; i++) {
     const i0 = indices[i] * 2

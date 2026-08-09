@@ -60,7 +60,157 @@ export function regular(cx: number, cy: number, radius: number, sides: number, r
   return finishOutlineOnly(points)
 }
 
-/** Lumpy closed blob — a radius modulated by two sine harmonics. */
+/**
+ * Smooth convex pebble — an egg, slightly squashed and tilted.
+ *
+ * Convex by construction, not by choosing gentle numbers. The radius follows a
+ * limaçon, r(θ) = 1 + taper·cos θ. Feeding that into the polar convexity
+ * condition r² + 2r′² − r·r″ ≥ 0 reduces to 1 + 3·taper·cos θ + 2·taper², whose
+ * minimum at cos θ = −1 is (1 − taper)(1 − 2·taper) — non-negative exactly while
+ * taper ≤ ½. The squash and the rotation applied afterwards are affine maps, and
+ * affine maps preserve convexity, so the result stays convex whatever they are.
+ *
+ * Sampling a convex curve puts the vertices in convex position, so the polygon
+ * is convex too. `taper` is clamped, so this cannot produce a dented shape.
+ *
+ * @param taper 0 is a plain ellipse; 0.5 is the most egg-like shape that is still convex
+ * @param squash vertical scale — 1 is round, smaller is flatter
+ */
+export function pebble(
+  cx: number, cy: number, radius: number,
+  segments = 24, taper = 0.28, squash = 0.86, rot = 0,
+): Shape {
+  const t = Math.min(0.5, Math.max(0, taper))
+  const cr = Math.cos(rot), sr = Math.sin(rot)
+
+  // Build around the polar origin first: r > 0 everywhere, so the origin is
+  // guaranteed to see the whole boundary and the hub fan is always valid.
+  const ring: number[] = []
+  const local: number[] = []
+  let ax = 0, ay = 0
+  for (let i = 0; i < segments; i++) {
+    const a = (i / segments) * Math.PI * 2
+    const r = radius * (1 + t * Math.cos(a))
+    const px = r * Math.cos(a)
+    const py = r * Math.sin(a) * squash
+    const rx = px * cr - py * sr
+    const ry = px * sr + py * cr
+    local.push(rx, ry)
+    ax += rx
+    ay += ry
+    ring.push(i + 1)
+  }
+  ax /= segments
+  ay /= segments
+
+  // Shift hub and ring together so the body's centre lands on (cx, cy).
+  const points: number[] = [cx - ax, cy - ay]
+  for (let i = 0; i < segments; i++) {
+    points.push(cx + local[i * 2] - ax, cy + local[i * 2 + 1] - ay)
+  }
+  return { points, outline: ring, tris: fanFromHub(0, ring) }
+}
+
+/**
+ * A simple two-legged creature: a rounded body on two stubby legs with feet.
+ *
+ * Properly concave — the notch between the legs is a reflex region, so this is
+ * not star-shaped from any single interior point and the hub fan used by the
+ * round shapes would produce triangles outside the body. It goes through ear
+ * clipping instead, which handles concave outlines.
+ *
+ * The outline is traced counter-clockwise: up the right side of the body, over
+ * the top, down the left, then down the outer left leg, across the foot, up the
+ * inside to the notch, and mirrored back along the right leg.
+ */
+export function biped(cx: number, cy: number, scale = 1, arcSegments = 18): Shape {
+  const S = scale
+  const bodyCy = 0.30 * S
+  const bw = 0.75 * S, bh = 0.72 * S
+  // Stubby, thick legs on purpose. A limb thinner than a few triangles is badly
+  // conditioned: ear clipping fills it with slivers, and at low stiffness it folds
+  // through itself faster than self collision can catch it.
+  const outerX = 0.56 * S
+  const innerX = 0.22 * S
+  const phi = Math.acos(Math.min(1, outerX / bw))
+  const hipY = bodyCy - bh * Math.sin(phi)
+  const kneeY = -0.34 * S
+  const ankleY = -0.78 * S
+  const footY = -0.90 * S
+  const notchY = -0.16 * S
+
+  const pts: number[] = []
+  const push = (x: number, y: number) => pts.push(cx + x, cy + y)
+
+  // Body: an elliptical arc from the right hip, over the head, to the left hip.
+  // Increasing angle keeps the traversal counter-clockwise.
+  for (let i = 0; i <= arcSegments; i++) {
+    const a = -phi + (i / arcSegments) * (Math.PI + 2 * phi)
+    push(bw * Math.cos(a), bodyCy + bh * Math.sin(a))
+  }
+
+  // Left leg: down the outside, around the foot, back up the inside.
+  push(-outerX, (hipY + ankleY) * 0.5)
+  push(-outerX, ankleY)
+  push(-0.70 * S, -0.84 * S)
+  push(-0.66 * S, footY)
+  push(-innerX, footY)
+  push(-innerX, (footY + kneeY) * 0.5)
+  push(-innerX, kneeY)
+
+  // The notch between the legs — the reflex vertex that makes this concave.
+  push(0, notchY)
+
+  // Right leg, mirrored.
+  push(innerX, kneeY)
+  push(innerX, (footY + kneeY) * 0.5)
+  push(innerX, footY)
+  push(0.66 * S, footY)
+  push(0.70 * S, -0.84 * S)
+  push(outerX, ankleY)
+  push(outerX, (hipY + ankleY) * 0.5)
+
+  return finishOutlineOnly(pts)
+}
+
+/**
+ * Symmetric lobed body — a peanut at two lobes, a clover at three.
+ *
+ * The counterpart to `pebble`, and concave for a stated reason rather than by
+ * eye. The radius is r(θ) = 1 + depth·cos(k·θ); putting that through the polar
+ * convexity condition and evaluating at the valley (cos kθ = −1) gives
+ * (1 − depth)·(1 − depth·(1 + k²)), so the boundary dents inward exactly when
+ *
+ *     depth > 1 / (1 + k²)
+ *
+ * which is 0.2 for two lobes and 0.1 for three. This is the shape to reach for
+ * when testing the concave collision path, because you can say how concave it is.
+ *
+ * r stays positive for depth < 1, so the hub still sees the whole boundary and
+ * the fan triangulation remains valid.
+ */
+export function lobed(
+  cx: number, cy: number, radius: number,
+  lobes = 2, depth = 0.34, segments = 28, rot = 0,
+): Shape {
+  const d = Math.min(0.9, Math.max(0, depth))
+  const points: number[] = [cx, cy]
+  const ring: number[] = []
+  for (let i = 0; i < segments; i++) {
+    const a = (i / segments) * Math.PI * 2
+    const r = radius * (1 + d * Math.cos(lobes * a))
+    points.push(cx + Math.cos(a + rot) * r, cy + Math.sin(a + rot) * r)
+    ring.push(i + 1)
+  }
+  return { points, outline: ring, tris: fanFromHub(0, ring) }
+}
+
+/** The depth at which `lobed` stops being convex, for a given lobe count. */
+export function lobedConcaveThreshold(lobes: number): number {
+  return 1 / (1 + lobes * lobes)
+}
+
+/** Lumpy closed blob — a radius modulated by two sine harmonics. Concave on purpose. */
 export function blob(cx: number, cy: number, radius: number, segments = 24, wobble = 0.28, phase = 0): Shape {
   const points: number[] = [cx, cy]
   const ring: number[] = []

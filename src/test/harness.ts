@@ -6,12 +6,12 @@
 import { polygonArea } from '../core/AreaConstraint'
 import { SoftBody } from '../core/SoftBody'
 import { World } from '../core/World'
-import { blob, box, disk, regular } from '../geom/shapes'
+import { biped, blob, box, disk, lobed, lobedConcaveThreshold, pebble, regular } from '../geom/shapes'
 import { earClip, signedArea } from '../geom/triangulate'
 import { pointInTriangle, triTriSAT } from '../collision/NarrowPhase'
 import { BroadPhase } from '../collision/BroadPhase'
 import { DistanceKind } from '../core/constraints/DistanceSet'
-import { makeCluster, matchCluster } from '../core/ShapeMatcher'
+import { clampStretch, makeCluster, matchCluster, MAX_GOAL_STRETCH } from '../core/ShapeMatcher'
 
 let failures = 0
 let checks = 0
@@ -73,6 +73,110 @@ section('triangulation')
   }
   ok('concave L: 4 triangles from 6 vertices', tris.length / 3 === 4, `got ${tris.length / 3}`)
   close('concave L: area preserved', lArea, 5, 1e-9)
+}
+
+section('convexity')
+{
+  /** A polygon is convex when every consecutive turn has the same sign. */
+  function isConvex(points: ArrayLike<number>, outline: ArrayLike<number>): boolean {
+    const n = outline.length
+    let sign = 0
+    for (let i = 0; i < n; i++) {
+      const a = outline[i] * 2
+      const b = outline[(i + 1) % n] * 2
+      const c = outline[(i + 2) % n] * 2
+      const cross =
+        (points[b] - points[a]) * (points[c + 1] - points[b + 1]) -
+        (points[b + 1] - points[a + 1]) * (points[c] - points[b])
+      if (Math.abs(cross) < 1e-12) continue // collinear run, no information
+      const s = cross > 0 ? 1 : -1
+      if (sign === 0) sign = s
+      else if (s !== sign) return false
+    }
+    return true
+  }
+
+  // Sweep the whole parameter space, including past the clamp, because the claim
+  // is that the shape is convex by construction rather than at tuned values.
+  let worst = ''
+  let convexCount = 0
+  let total = 0
+  for (const taper of [0, 0.1, 0.28, 0.5, 0.9, 2]) {
+    for (const squash of [0.4, 0.7, 0.86, 1]) {
+      for (const rot of [0, 0.55, 2.4]) {
+        for (const segs of [8, 13, 24, 40]) {
+          total++
+          const p = pebble(0, 0, 1.4, segs, taper, squash, rot)
+          if (isConvex(p.points, p.outline)) convexCount++
+          else if (!worst) worst = `taper ${taper} squash ${squash} rot ${rot} segs ${segs}`
+        }
+      }
+    }
+  }
+  ok(`pebble is convex across all ${total} parameter combinations`, convexCount === total, worst)
+
+  // The hub must stay inside, or the fan triangulation is invalid.
+  {
+    const p = pebble(0, 0, 1.4, 24, 0.5, 0.5, 1.0)
+    let area = 0
+    for (let t = 0; t < p.tris.length; t += 3) {
+      area += signedArea(p.points, [p.tris[t], p.tris[t + 1], p.tris[t + 2]])
+    }
+    close('pebble: the hub fan covers exactly the outline', Math.abs(area), Math.abs(signedArea(p.points, p.outline)), 1e-9)
+  }
+
+  ok('disk is convex', isConvex(disk(0, 0, 1, 20).points, disk(0, 0, 1, 20).outline))
+  ok('regular polygon is convex', isConvex(regular(0, 0, 1, 7).points, regular(0, 0, 1, 7).outline))
+  ok('box is convex', isConvex(box(0, 0, 2, 1, 4, 3).points, box(0, 0, 2, 1, 4, 3).outline))
+
+  // blob is deliberately NOT convex — it is the shape that exercises the
+  // concave-body collision path, which is the reason collision works on
+  // triangles rather than whole polygons.
+  const lumpy = blob(0, 0, 1.4, 24, 0.26)
+  ok('blob is concave, on purpose', !isConvex(lumpy.points, lumpy.outline))
+
+  // `lobed` states exactly where it stops being convex, so test the prediction
+  // rather than a hand-picked value.
+  for (const lobes of [2, 3, 4]) {
+    const t = lobedConcaveThreshold(lobes)
+    const below = lobed(0, 0, 1.4, lobes, t * 0.5, 64)
+    const above = lobed(0, 0, 1.4, lobes, t * 2.0, 64)
+    ok(`lobed(${lobes}): convex below the predicted threshold ${t.toFixed(3)}`, isConvex(below.points, below.outline))
+    ok(`lobed(${lobes}): concave above it`, !isConvex(above.points, above.outline))
+  }
+
+  // The biped is the one hand-authored outline, and the only truly reflex shape:
+  // the notch between its legs means no single interior point sees the whole
+  // boundary, so it must go through ear clipping rather than a hub fan.
+  {
+    const c = biped(0, 0, 1.5)
+    ok('biped is concave', !isConvex(c.points, c.outline))
+    ok('biped outline is wound counter-clockwise', signedArea(c.points, c.outline) > 0)
+    let tri = 0
+    for (let t = 0; t < c.tris.length; t += 3) {
+      tri += Math.abs(signedArea(c.points, [c.tris[t], c.tris[t + 1], c.tris[t + 2]]))
+    }
+    // Equal areas prove the polygon is simple and the triangles stay inside it —
+    // a fan from a hub would spill across the notch and overshoot here.
+    close('biped: ear clipping covers exactly the outline, no spill', tri, Math.abs(signedArea(c.points, c.outline)), 1e-9)
+
+    const world = new World()
+    const body = world.add(new SoftBody(biped(0, 4.2, 1.5)))
+    run(world, 8.0)
+    ok('biped settles and stays finite', finite(body))
+    const kept = Math.abs(polygonArea(body.x, body.outline)) / body.restArea
+    ok('biped keeps its area while standing', kept > 0.9 && kept < 1.1, `${(kept * 100).toFixed(1)}%`)
+  }
+
+  // A clockwise outline must be normalised, or the area constraint compares a
+  // negative area against a positive rest area and tries to invert the body.
+  {
+    const src = disk(0, 0, 1, 16)
+    const reversed = { points: src.points, outline: [...src.outline].reverse(), tris: src.tris }
+    const body = new World().add(new SoftBody(reversed))
+    ok('a clockwise outline is normalised on construction', signedArea(body.rest, body.outline) > 0)
+    close('… and its rest area matches the original', body.restArea, Math.abs(signedArea(src.points, src.outline)), 1e-9)
+  }
 }
 
 // ------------------------------------------------------------ shape matching
@@ -616,9 +720,17 @@ section('distance constraint')
     const gap = () => Math.hypot(a.x[1 * 2] - b.x[1 * 2], a.x[1 * 2 + 1] - b.x[1 * 2 + 1])
     const before = gap()
     world.addDistance(a, 1, b, 1, { rest: 4, kind: DistanceKind.Max })
-    run(world, 3.0)
+    let maxGapSeen = 0
+    for (let s = 0; s < 180; s++) {
+      world.step(1 / 60)
+      if (s > 30) maxGapSeen = Math.max(maxGapSeen, gap())
+    }
     ok('a taut max-distance constraint reels them in', gap() < before - 1, `${before.toFixed(2)} → ${gap().toFixed(2)}`)
-    ok('… and stops at the limit, not past it', gap() > 3.5, `${gap().toFixed(2)}`)
+    // The contract of a MAX constraint is an upper bound, not a resting length:
+    // once inside the limit it goes slack, so with no damping the pair keeps
+    // coasting inward and ends up touching. What must never happen is the gap
+    // exceeding the limit.
+    ok('… and never exceeds the limit thereafter', maxGapSeen <= 4 + 0.05, `max gap ${maxGapSeen.toFixed(2)}`)
   }
 }
 
@@ -670,6 +782,156 @@ section('chain of joints')
   }
   ok('every link holds its length', worst < 0.12, `worst error ${worst.toFixed(4)}`)
   ok('the chain hangs below its anchor', links[4].x[1 * 2 + 1] < links[0].x[1 * 2 + 1] - 4)
+}
+
+section('stability guards')
+{
+  // Each of these pins down a fix for a real explosion found by the stress sweep.
+
+  // 1. Mass spread. Ear clipping a thin limb gives sliver triangles almost no
+  //    mass; the biped once hit 270:1 inside one body, and since every correction
+  //    is weighted by INVERSE mass, the featherweights got flung through the body.
+  {
+    let worstRatio = 0
+    let worstName = ''
+    for (const [name, shape] of [
+      ['disk', disk(0, 0, 1.2, 20)], ['box', box(0, 0, 2.2, 1.5, 5, 4)],
+      ['pebble', pebble(0, 0, 1.3, 24)], ['lobed', lobed(0, 0, 1.3, 2, 0.36, 28)],
+      ['blob', blob(0, 0, 1.3, 24, 0.26)], ['biped', biped(0, 0, 1.4)],
+    ] as const) {
+      const b = new World().add(new SoftBody(shape))
+      let mn = Infinity, mx = -Infinity, total = 0
+      for (let i = 0; i < b.n; i++) { mn = Math.min(mn, b.mass[i]); mx = Math.max(mx, b.mass[i]); total += b.mass[i] }
+      if (mx / mn > worstRatio) { worstRatio = mx / mn; worstName = name }
+      close(`${name}: clamping preserves total mass`, total, b.restArea, b.restArea * 1e-9)
+    }
+    const bound = SoftBody.MASS_SPREAD_MAX / SoftBody.MASS_SPREAD_MIN
+    ok('no body has a mass ratio above the bound', worstRatio <= bound + 1e-9, `worst ${worstName} ${worstRatio.toFixed(1)} > ${bound}`)
+  }
+
+  // 2. The linear-deformation goal. Normalising to unit determinant does NOT
+  //    bound the transform: the singular values become √k and 1/√k for condition
+  //    number k, so a body crushed flat produced goals 45x its own size.
+  {
+    const m = new Float64Array(4)
+    let worst = 0
+    for (const squash of [0.5, 0.1, 0.01, 0.001]) {
+      // the normalised fit for a pure squash: diag(1/√s, √s)
+      const s = Math.sqrt(squash)
+      m[0] = 1 / s; m[1] = 0; m[2] = 0; m[3] = s
+      clampStretch(m, MAX_GOAL_STRETCH)
+      worst = Math.max(worst, Math.abs(m[0]), Math.abs(m[3]))
+    }
+    ok('a crushed body cannot produce a runaway goal', worst <= MAX_GOAL_STRETCH + 1e-9, `max stretch ${worst.toFixed(2)}`)
+
+    for (const a of [0, 0.9, -2.1]) {
+      const r = new Float64Array([Math.cos(a), -Math.sin(a), Math.sin(a), Math.cos(a)])
+      const orig = Float64Array.from(r)
+      clampStretch(r, MAX_GOAL_STRETCH)
+      let d = 0
+      for (let k = 0; k < 4; k++) d = Math.max(d, Math.abs(r[k] - orig[k]))
+      ok(`rotation ${a} passes through the clamp untouched`, d < 1e-12, `${d}`)
+    }
+  }
+
+  // 3. The mouse grab used to teleport: an unbounded position jump becomes Δx/h
+  //    of velocity, launching the body and everything it touched.
+  {
+    const world = new World()
+    world.params.gravity = 0
+    const b = world.add(new SoftBody(disk(0, 5, 1, 16)))
+    world.grab = { body: b, particle: 3, x: 9, y: 11 } // cursor a long way off
+    world.step(1 / 60)
+    let mv = 0
+    for (let i = 0; i < b.n; i++) mv = Math.max(mv, Math.hypot(b.v[i * 2], b.v[i * 2 + 1]))
+    ok('a distant grab does not launch the body', mv < 120, `max |v| ${mv.toFixed(0)}`)
+    ok('… and does not trip the safety clamp', world.stats.clamped === 0, `${world.stats.clamped}`)
+  }
+
+  // 4. Contact stacking. Gauss-Seidel applies each contact's FULL correction in
+  //    turn, so a particle caught between sixteen overlapping triangles was
+  //    corrected sixteen times and launched.
+  {
+    const world = new World()
+    const bodies = [
+      world.add(new SoftBody(disk(0, 3, 1.2, 20))),
+      world.add(new SoftBody(biped(0.4, 8, 1.4))),
+    ]
+    let peak = 0
+    for (let s = 0; s < 600; s++) {
+      world.step(1 / 60)
+      for (const b of bodies) {
+        for (let i = 0; i < b.n; i++) peak = Math.max(peak, Math.hypot(b.v[i * 2], b.v[i * 2 + 1]))
+      }
+    }
+    ok('a creature landing on a disk does not spike', peak < 200, `peak |v| ${peak.toFixed(0)}`)
+    ok('… and both bodies stay finite', bodies.every(finite))
+  }
+
+  // 5. Self-collision gating. Distance is measured in triangle HOPS along the
+  //    mesh, and the hop graph must be built on shared EDGES: ear clipping leaves
+  //    one vertex shared by many triangles, so a vertex graph has huge degree and
+  //    two hops swallowed the entire mesh, silently disabling self collision.
+  {
+    // a body that merely settles must produce no self contacts at all
+    const calm = new World()
+    const c = calm.add(new SoftBody(biped(0, 4.2, 1.5)))
+    let calmSelf = 0
+    for (let s = 0; s < 480; s++) {
+      calm.step(1 / 60)
+      for (let k = 0; k < calm.contactTotal; k++) {
+        const ct = calm.contacts[k]
+        if (ct.bj >= 0 && ct.bi === ct.bj) calmSelf++
+      }
+    }
+    ok('a settling creature reports no spurious self contacts', calmSelf === 0, `${calmSelf}`)
+    ok('… and stays finite', finite(c))
+
+    // a beam folded back on itself must still produce them
+    const world = new World()
+    world.params.gravity = 12
+    world.params.alpha = 0.5
+    const beam = world.add(new SoftBody(box(0, 7, 10, 0.5, 30, 1), { clusterFraction: 0.08 }))
+    const ends: number[] = []
+    for (let i = 0; i < beam.n; i++) if (Math.abs(beam.x[i * 2]) > 4.6) { ends.push(i); beam.setPinned(i, true) }
+    const x0 = ends.map(i => beam.x[i * 2])
+    let folded = 0
+    for (let s = 0; s < 420; s++) {
+      const t = Math.min(1, s / 180)
+      ends.forEach((i, k) => { beam.x[i * 2] = x0[k] * (1 - t) + Math.sign(x0[k]) * 0.15 * t })
+      world.step(1 / 60)
+      for (let k = 0; k < world.contactTotal; k++) {
+        const ct = world.contacts[k]
+        if (ct.bj >= 0 && ct.bi === ct.bj) folded++
+      }
+    }
+    ok('a beam doubled back on itself does report self contacts', folded > 1000, `${folded}`)
+  }
+
+  // 6. A badly violated rigid constraint used to resolve its whole error in one
+  //    substep, the same teleport problem as the grab. The cap takes the peak from
+  //    349 to 191 here; the residual is not the constraint but the rest of the body
+  //    catching up to its displaced particle through shape matching, so tightening
+  //    the budget further buys little (0.2 only reaches 115) and costs
+  //    responsiveness. The threshold guards against losing the cap entirely.
+  {
+    const world = new World()
+    world.params.gravity = 0
+    world.params.damping = 0
+    world.bounds = { minX: -50, maxX: 50, minY: -50, maxY: 50 }
+    const a = world.add(new SoftBody(disk(-8, 5, 0.8, 14)))
+    const b = world.add(new SoftBody(disk(8, 5, 0.8, 14)))
+    world.addDistance(a, 1, b, 1, { rest: 1 }) // violated by ~15 units on creation
+    let peak = 0
+    for (let s = 0; s < 120; s++) {
+      world.step(1 / 60)
+      for (const body of [a, b]) {
+        for (let i = 0; i < body.n; i++) peak = Math.max(peak, Math.hypot(body.v[i * 2], body.v[i * 2 + 1]))
+      }
+    }
+    ok('a grossly violated joint does not slingshot', peak < 250, `peak |v| ${peak.toFixed(0)}`)
+    ok('… and both bodies stay finite', finite(a) && finite(b))
+  }
 }
 
 section('performance')

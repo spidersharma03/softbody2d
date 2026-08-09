@@ -43,6 +43,23 @@ export interface Grab {
 }
 
 export class World {
+  /**
+   * How many steps apart two triangles must be in the mesh before they are
+   * allowed to collide with each other. See `selfExclude` for why this is
+   * measured along the material rather than through space.
+   */
+  static readonly SELF_COLLISION_HOPS = 2
+
+  /**
+   * Per-substep movement budgets, as fractions of the CFL step (one broad-phase
+   * cell per substep). Contacts get the largest allowance because they have to
+   * clear real penetration quickly; a dragged particle and a violated joint do
+   * not, and both become slingshots at the full budget — velocity is Δx/h, so a
+   * whole cell per substep is already ~190 units/s.
+   */
+  static readonly GRAB_BUDGET = 0.25
+  static readonly CONSTRAINT_BUDGET = 0.5
+
   readonly bodies: SoftBody[] = []
 
   /** every particle in the world, contiguously — bodies hold views into this */
@@ -79,6 +96,22 @@ export class World {
   private triBody = new Int32Array(0)
   private triIdx = new Uint32Array(0)
   private triAABB = new Float64Array(0)
+  private triDegenerate = new Uint8Array(0)
+  /**
+   * Triangle pairs that may never self-collide, keyed as i*triCount + j (i < j).
+   *
+   * Self collision means the body FOLDED: two patches far apart IN THE MATERIAL
+   * have met in space. Nearness in space is not the test — a bent elbow puts
+   * neighbouring triangles close together, and that is deformation, not a fold.
+   *
+   * Distance is therefore measured along the mesh, in triangle hops. Euclidean
+   * rest distance looks equivalent and is not: the biped's two legs sit a few
+   * millimetres apart in rest space but are a long way apart along the material,
+   * so a distance gate wide enough to silence the notch also stops the legs from
+   * ever colliding, and a whipped creature puts one leg straight through the
+   * other. Hop distance separates the two cases correctly.
+   */
+  private selfExclude = new Set<number>()
   private broad = new BroadPhase(1)
   private topologyDirty = true
 
@@ -88,6 +121,9 @@ export class World {
   /** live contact list — read `contactTotal` entries; the array itself is reused */
   get contacts(): readonly Contact[] { return this.contactPool }
   get contactTotal(): number { return this.contactCount }
+
+  /** contacts touching each particle this substep, by flat pool index */
+  private contactLoad = new Int32Array(0)
 
   private mtv = { nx: 0, ny: 0, depth: 0 }
   private near = { dist: 0, w0: 0, w1: 0, w2: 0 }
@@ -183,6 +219,7 @@ export class World {
     this.triBody = new Int32Array(count)
     this.triIdx = new Uint32Array(count * 3)
     this.triAABB = new Float64Array(count * 4)
+    this.triDegenerate = new Uint8Array(count)
 
     let t = 0
     let edgeSum = 0
@@ -198,12 +235,84 @@ export class World {
           Math.abs(b.rest[c] - b.rest[a]), Math.abs(b.rest[d] - b.rest[a]),
           Math.abs(b.rest[c + 1] - b.rest[a + 1]), Math.abs(b.rest[d + 1] - b.rest[a + 1]),
         )
+
+        const cx = (b.rest[a] + b.rest[c] + b.rest[d]) / 3
+        const cy = (b.rest[a + 1] + b.rest[c + 1] + b.rest[d + 1]) / 3
+        const rad = Math.sqrt(Math.max(
+          (b.rest[a] - cx) ** 2 + (b.rest[a + 1] - cy) ** 2,
+          (b.rest[c] - cx) ** 2 + (b.rest[c + 1] - cy) ** 2,
+          (b.rest[d] - cx) ** 2 + (b.rest[d + 1] - cy) ** 2,
+        ))
+        const restArea = Math.abs(
+          (b.rest[c] - b.rest[a]) * (b.rest[d + 1] - b.rest[a + 1]) -
+          (b.rest[c + 1] - b.rest[a + 1]) * (b.rest[d] - b.rest[a]),
+        ) * 0.5
+        // Ear clipping a shape with collinear runs (the biped's straight legs)
+        // can leave slivers. Their edge normals are numerical noise, so they are
+        // excluded from collision rather than allowed to emit garbage contacts.
+        this.triDegenerate[t] = restArea < rad * rad * 1e-3 ? 1 : 0
         t++
       }
     }
     // A cell about the size of one triangle keeps buckets short in both directions.
     this.broad.cellSize = count > 0 ? Math.max(0.05, edgeSum / count) : 1
+    this.buildSelfExclusions()
     this.topologyDirty = false
+  }
+
+  /** Flood out `SELF_COLLISION_HOPS` triangles from each triangle and bar those pairs. */
+  private buildSelfExclusions(): void {
+    this.selfExclude.clear()
+    const count = this.triCount
+    let base = 0
+
+    for (const body of this.bodies) {
+      const nTris = body.tris.length / 3
+
+      // Adjacency must be built on shared EDGES, not shared vertices. Ear clipping
+      // routinely leaves one vertex shared by a dozen triangles, so a vertex graph
+      // has huge degree and two hops swallows the whole mesh — which silently
+      // disabled self collision entirely. The edge graph is the triangulation's
+      // dual: degree at most three, and hop count actually measures distance
+      // along the material. Triangles sharing only a vertex are still excluded,
+      // by the direct test in the accept callback.
+      const byEdge = new Map<number, number[]>()
+      const adjacency: number[][] = []
+      for (let k = 0; k < nTris; k++) adjacency.push([])
+      for (let k = 0; k < nTris; k++) {
+        for (let c = 0; c < 3; c++) {
+          const v0 = this.triIdx[(base + k) * 3 + c]
+          const v1 = this.triIdx[(base + k) * 3 + ((c + 1) % 3)]
+          const key = v0 < v1 ? v0 * 1e6 + v1 : v1 * 1e6 + v0
+          let list = byEdge.get(key)
+          if (list === undefined) byEdge.set(key, list = [])
+          for (const other of list) {
+            adjacency[k].push(other)
+            adjacency[other - base].push(base + k)
+          }
+          list.push(base + k)
+        }
+      }
+
+      for (let k = 0; k < nTris; k++) {
+        const seed = base + k
+        const seen = new Set<number>([seed])
+        let frontier = [seed]
+        for (let hop = 0; hop < World.SELF_COLLISION_HOPS; hop++) {
+          const next: number[] = []
+          for (const t of frontier) {
+            for (const other of adjacency[t - base]) {
+              if (!seen.has(other)) { seen.add(other); next.push(other) }
+            }
+          }
+          frontier = next
+        }
+        for (const other of seen) {
+          if (other > seed) this.selfExclude.add(seed * count + other)
+        }
+      }
+      base += nTris
+    }
   }
 
   private updateTriangleAABBs(margin: number): void {
@@ -235,6 +344,8 @@ export class World {
     this.broad.build(this.triCount, this.triAABB, (i, j) => {
       const bi = this.triBody[i]
       const bj = this.triBody[j]
+      if (this.triDegenerate[i] || this.triDegenerate[j]) return false
+
       if (bi === bj) {
         if (!selfCollision) return false
         // Neighbouring triangles always "overlap" at their shared vertex.
@@ -243,7 +354,8 @@ export class World {
             if (this.triIdx[i * 3 + a] === this.triIdx[j * 3 + b]) return false
           }
         }
-        return true
+        // Nearby along the material is deformation, not a fold. See `selfExclude`.
+        return !this.selfExclude.has(i < j ? i * this.triCount + j : j * this.triCount + i)
       }
       const A = this.bodies[bi]
       const B = this.bodies[bj]
@@ -365,6 +477,22 @@ export class World {
     // Emitted last so the solver resolves walls after body-body contacts: a body
     // may be pushed out of another body, but never out of the world.
     this.collideBounds()
+    this.updateContactLoad()
+  }
+
+  private updateContactLoad(): void {
+    const n = this.particles.count
+    if (this.contactLoad.length < n) this.contactLoad = new Int32Array(n * 2)
+    this.contactLoad.fill(0, 0, n)
+    for (let i = 0; i < this.contactCount; i++) {
+      const c = this.contactPool[i]
+      this.contactLoad[this.bodies[c.bi].base + c.pi]++
+      if (c.bj < 0) continue
+      const bb = this.bodies[c.bj].base
+      this.contactLoad[bb + c.t0]++
+      this.contactLoad[bb + c.t1]++
+      this.contactLoad[bb + c.t2]++
+    }
   }
 
   private collideBounds(): void {
@@ -417,13 +545,31 @@ export class World {
     }
   }
 
-  private solveGrab(): void {
+  /**
+   * Pull the grabbed particle toward the cursor.
+   *
+   * The correction is capped. Without a cap this is a teleport: the cursor can be
+   * anywhere, and moving a particle there in one substep produces a velocity of
+   * Δx/h, which at eight substeps means a 5-unit cursor jump becomes a speed of
+   * over 2000. That launches the body and everything it touches. Capping to the
+   * same CFL budget the rest of the step uses turns the grab into a strong drag
+   * rather than a slingshot.
+   */
+  private solveGrab(maxStep: number): void {
     const g = this.grab
     if (!g) return
     const i = g.particle
     if (g.body.invMass[i] === 0) return
-    g.body.x[i * 2] += 0.6 * (g.x - g.body.x[i * 2])
-    g.body.x[i * 2 + 1] += 0.6 * (g.y - g.body.x[i * 2 + 1])
+    let dx = 0.6 * (g.x - g.body.x[i * 2])
+    let dy = 0.6 * (g.y - g.body.x[i * 2 + 1])
+    const d = Math.hypot(dx, dy)
+    if (d > maxStep) {
+      const s = maxStep / d
+      dx *= s
+      dy *= s
+    }
+    g.body.x[i * 2] += dx
+    g.body.x[i * 2 + 1] += dy
   }
 
   /** One full frame: broad phase once, then `substeps` XPBD substeps. */
@@ -446,6 +592,7 @@ export class World {
     const cell = this.broad.cellSize
     const maxCorrection = cell * 2
     const maxSpeed = cell / h
+    const cflStep = maxSpeed * h
 
     for (let s = 0; s < substeps; s++) {
       // predict
@@ -475,13 +622,13 @@ export class World {
         this.shapeMatch(alphaSub)
         // Structural constraints come after shape matching, so a joint is not
         // immediately torn apart by each body pulling toward its own rest pose.
-        this.distance.solve(this.particles, h)
+        this.distance.solve(this.particles, h, cflStep * World.CONSTRAINT_BUDGET)
         for (const b of this.bodies) {
           solveArea(b.x, b.invMass, b.outline, b.restArea, p.areaStiffness, p.pressure)
         }
-        this.solveGrab()
+        this.solveGrab(cflStep * World.GRAB_BUDGET)
         // Contacts last: they must win over shape matching.
-        solveContactPositions(this.bodies, this.contactPool, this.contactCount, maxCorrection)
+        solveContactPositions(this.bodies, this.contactPool, this.contactCount, maxCorrection, this.contactLoad)
       }
 
       const invH = 1 / h
