@@ -11,6 +11,11 @@ import { earClip, signedArea } from '../geom/triangulate'
 import { pointInTriangle, triTriSAT } from '../collision/NarrowPhase'
 import { BroadPhase } from '../collision/BroadPhase'
 import { DistanceKind } from '../core/constraints/DistanceSet'
+import { AngleKind, AngleSet } from '../core/constraints/AngleSet'
+import { ParticlePool } from '../core/ParticlePool'
+import { lattice, strand } from '../geom/shapes'
+import { rope, truss } from '../scenes'
+import { armScene, bridgeScene, pulleyScene, ropeScene, stackScene, towerScene } from '../scenes'
 import { clampStretch, makeCluster, matchCluster, MAX_GOAL_STRETCH } from '../core/ShapeMatcher'
 
 let failures = 0
@@ -932,6 +937,241 @@ section('stability guards')
     ok('a grossly violated joint does not slingshot', peak < 250, `peak |v| ${peak.toFixed(0)}`)
     ok('… and both bodies stay finite', finite(a) && finite(b))
   }
+}
+
+section('angle constraint')
+{
+  // Straight must read zero. Measuring the TURN rather than the included angle
+  // keeps "straight" away from the wrap discontinuity at π, which is what makes
+  // limits usable at all.
+  const pool = new ParticlePool()
+  const base = pool.alloc(3)
+  const put = (i: number, x: number, y: number) => {
+    pool.x[(base + i) * 2] = x; pool.x[(base + i) * 2 + 1] = y
+    pool.prev[(base + i) * 2] = x; pool.prev[(base + i) * 2 + 1] = y
+    pool.mass[base + i] = [1, 3, 7][i]  // unequal on purpose
+    pool.invMass[base + i] = 1 / pool.mass[base + i]
+  }
+  put(0, 0, 0); put(1, 2, 0); put(2, 4, 0)
+  close('a straight path has zero turn angle', AngleSet.measure(pool, base, base + 1, base + 2), 0, 1e-12)
+  put(2, 2, 2)
+  close('a quarter turn reads π/2', AngleSet.measure(pool, base, base + 1, base + 2), Math.PI / 2, 1e-12)
+  put(2, 2, -2)
+  close('the other way reads −π/2', AngleSet.measure(pool, base, base + 1, base + 2), -Math.PI / 2, 1e-12)
+
+  // Gradients must sum to zero, or the constraint invents momentum. Checked
+  // numerically rather than trusting the derivation.
+  put(0, 0, 0); put(1, 2, 0); put(2, 3, 2)
+  {
+    const eps = 1e-6
+    let sx = 0, sy = 0
+    for (let i = 0; i < 3; i++) {
+      const p = base + i
+      const ox = pool.x[p * 2], oy = pool.x[p * 2 + 1]
+      pool.x[p * 2] = ox + eps
+      const up = AngleSet.measure(pool, base, base + 1, base + 2)
+      pool.x[p * 2] = ox - eps
+      const dn = AngleSet.measure(pool, base, base + 1, base + 2)
+      pool.x[p * 2] = ox
+      sx += (up - dn) / (2 * eps)
+      pool.x[p * 2 + 1] = oy + eps
+      const up2 = AngleSet.measure(pool, base, base + 1, base + 2)
+      pool.x[p * 2 + 1] = oy - eps
+      const dn2 = AngleSet.measure(pool, base, base + 1, base + 2)
+      pool.x[p * 2 + 1] = oy
+      sy += (up2 - dn2) / (2 * eps)
+    }
+    ok('Σ∇C = 0 (no invented momentum)', Math.hypot(sx, sy) < 1e-6, `(${sx.toExponential(1)}, ${sy.toExponential(1)})`)
+  }
+
+  // Solving in isolation with unequal masses must not move the centre of mass.
+  {
+    const set = new AngleSet()
+    set.add([0, 0, 0], [0, 1, 2], [base, base + 1, base + 2], 0, 0, AngleKind.Equality)
+    const com = () => {
+      let mx = 0, my = 0, m = 0
+      for (let i = 0; i < 3; i++) {
+        const p = base + i
+        mx += pool.x[p * 2] * pool.mass[p]; my += pool.x[p * 2 + 1] * pool.mass[p]; m += pool.mass[p]
+      }
+      return [mx / m, my / m]
+    }
+    const [x0, y0] = com()
+    for (let k = 0; k < 200; k++) set.solve(pool, 1 / 480, 1e9)
+    const [x1, y1] = com()
+    ok('the angle solve conserves the centre of mass', Math.hypot(x1 - x0, y1 - y0) < 1e-9,
+       `${Math.hypot(x1 - x0, y1 - y0).toExponential(2)}`)
+    close('… and drives the angle to its rest value', AngleSet.measure(pool, base, base + 1, base + 2), 0, 1e-6)
+  }
+}
+
+section('bending, shear, springs and pulleys')
+{
+  // BEND. A vertical rope is pulled straight by gravity whatever its stiffness,
+  // so the only honest test is a horizontal cantilever.
+  {
+    const droop: number[] = []
+    for (const bendCompliance of [undefined, 1e-2, 1e-4, 1e-6]) {
+      const world = new World()
+      const r = rope(world, -5, 10, 1, 10, { count: 13, bendCompliance })
+      r.setPinned(0, true)
+      r.setPinned(1, true) // two pins make a clamp; one is only a hinge
+      run(world, 10)
+      droop.push(10 - r.x[(r.n - 1) * 2 + 1])
+      ok(`cantilever (bend ${bendCompliance ?? 'none'}) stays finite`, finite(r))
+    }
+    console.log(`  · cantilever tip droop: ${droop.map(d => d.toFixed(2)).join(' → ')}`)
+    ok('stiffer bending droops less, monotonically',
+       droop[0] > droop[1] && droop[1] > droop[2] && droop[2] > droop[3],
+       droop.map(d => d.toFixed(2)).join(' '))
+  }
+
+  // SHEAR. A square lattice with only edge constraints is a mechanism: every
+  // cell can shear into a parallelogram with all four edges keeping their
+  // length. The load has to be OFF-CENTRE or the symmetric structure never
+  // leans, and bolted on rather than rested on, because a lattice has no
+  // triangulation and so takes part in no body-body collision.
+  {
+    const height = (b: SoftBody) => {
+      let lo = Infinity, hi = -Infinity
+      for (let i = 0; i < b.n; i++) { lo = Math.min(lo, b.x[i * 2 + 1]); hi = Math.max(hi, b.x[i * 2 + 1]) }
+      return hi - lo
+    }
+    const settled: number[] = []
+    for (const shear of [true, false]) {
+      const world = new World()
+      const t = truss(world, 0, 4.2, { cols: 3, rows: 8, spacing: 0.9, shear })
+      const load = world.add(new SoftBody(box(1.8, 8.6, 1.8, 1.4, 4, 3), { density: 5 }))
+      let nearest = 0
+      for (let i = 0; i < load.n; i++) if (load.x[i * 2] < load.x[nearest * 2]) nearest = i
+      world.addDistance(t.body, t.at(t.cols - 1, t.rows - 1), load, nearest, { rest: 0.2 })
+      run(world, 15)
+      settled.push(height(t.body))
+      ok(`truss (shear ${shear}) stays finite`, finite(t.body))
+    }
+    console.log(`  · tower height braced ${settled[0].toFixed(2)} vs unbraced ${settled[1].toFixed(2)}`)
+    ok('the braced tower keeps its height', settled[0] > 6, `${settled[0].toFixed(2)}`)
+    ok('the unbraced one folds flat', settled[1] < settled[0] * 0.4, `${settled[1].toFixed(2)}`)
+  }
+
+  // SPRING. A spring is a compliant distance link, not a separate type.
+  {
+    const stretch: number[] = []
+    for (const compliance of [1e-4, 1e-3, 1e-2]) {
+      const world = new World()
+      world.params.gravity = 15
+      const anchor = world.add(new SoftBody(disk(0, 12, 0.7, 14)))
+      for (let i = 0; i < anchor.n; i++) anchor.setPinned(i, true)
+      const load = world.add(new SoftBody(disk(0, 9, 1.1, 16), { density: 3 }))
+      world.addSpring(anchor, 1, load, 1, compliance, 0.5, 2)
+      run(world, 8)
+      stretch.push(Math.hypot(anchor.x[2] - load.x[2], anchor.x[3] - load.x[3]) - 2)
+    }
+    console.log(`  · spring stretch: ${stretch.map(s => s.toFixed(3)).join(' → ')}`)
+    ok('a softer spring stretches further', stretch[0] < stretch[1] && stretch[1] < stretch[2],
+       stretch.map(s => s.toFixed(3)).join(' '))
+  }
+
+  // Damping must remove energy, never add it.
+  {
+    const settle = (damping: number) => {
+      const world = new World()
+      world.params.gravity = 15
+      const anchor = world.add(new SoftBody(disk(0, 12, 0.7, 14)))
+      for (let i = 0; i < anchor.n; i++) anchor.setPinned(i, true)
+      const load = world.add(new SoftBody(disk(0, 8, 1.1, 16), { density: 3 }))
+      world.addSpring(anchor, 1, load, 1, 5e-3, damping, 2)
+      run(world, 4)
+      let v = 0
+      for (let i = 0; i < load.n; i++) v = Math.max(v, Math.hypot(load.v[i * 2], load.v[i * 2 + 1]))
+      return v
+    }
+    const undamped = settle(0)
+    const damped = settle(2)
+    console.log(`  · spring residual speed: undamped ${undamped.toFixed(3)}, damped ${damped.toFixed(3)}`)
+    ok('damping settles a spring faster', damped < undamped, `${damped.toFixed(3)} vs ${undamped.toFixed(3)}`)
+  }
+
+  // PULLEY. Mechanical advantage lives on the ratio side: it feels r times the
+  // tension and moves 1/r as far.
+  {
+    const world = new World()
+    world.params.gravity = 15
+    const mount = world.add(new SoftBody(box(0, 13.2, 9, 0.5, 6, 2)))
+    for (let i = 0; i < mount.n; i++) mount.setPinned(i, true)
+    let la = 0, ra = 0
+    for (let i = 0; i < mount.n; i++) {
+      if (mount.x[i * 2] < mount.x[la * 2]) la = i
+      if (mount.x[i * 2] > mount.x[ra * 2]) ra = i
+    }
+    const effort = world.add(new SoftBody(box(-4, 9, 1.6, 1.6, 4, 4), { density: 1 }))
+    const load = world.add(new SoftBody(box(4, 9, 1.6, 1.6, 4, 4), { density: 2.5 }))
+    const top = (b: SoftBody) => { let k = 0; for (let i = 0; i < b.n; i++) if (b.x[i * 2 + 1] > b.x[k * 2 + 1]) k = i; return k }
+    world.addPulley(effort, top(effort), mount, la, load, top(load), mount, ra, { ratio: 3 })
+    const e0 = effort.x[top(effort) * 2 + 1], l0 = load.x[top(load) * 2 + 1]
+    run(world, 15)
+    const de = effort.x[top(effort) * 2 + 1] - e0
+    const dl = load.x[top(load) * 2 + 1] - l0
+    console.log(`  · pulley ratio 3: effort moved ${de.toFixed(2)}, load moved ${dl.toFixed(2)}`)
+    ok('a 1x effort lifts a 2.5x load at 3:1 advantage', dl > 0.5 && de < -0.5, `${de.toFixed(2)} / ${dl.toFixed(2)}`)
+    close('… and the load moves a third as far', Math.abs(de) / Math.abs(dl), 3, 0.5)
+  }
+
+  // ANGLE LIMIT. Holds at rest; a position-based solver overshoots transiently
+  // under impact, and limits are only meaningful within ±π of rest.
+  {
+    const world = new World()
+    const a = world.add(new SoftBody(box(-3, 9, 3, 0.6, 5, 2)))
+    const b = world.add(new SoftBody(box(0.6, 9, 3, 0.6, 5, 2)))
+    const lm = (bb: SoftBody) => { let k = 0; for (let i = 0; i < bb.n; i++) if (bb.x[i * 2] < bb.x[k * 2]) k = i; return k }
+    const rm = (bb: SoftBody) => { let k = 0; for (let i = 0; i < bb.n; i++) if (bb.x[i * 2] > bb.x[k * 2]) k = i; return k }
+    for (let i = 0; i < a.n; i++) a.setPinned(i, true)
+    world.addPin(a, rm(a), b, lm(b))
+    world.addAngle(a, lm(a), b, lm(b), b, rm(b), { rest: 0, kind: AngleKind.Min })
+    run(world, 10)
+    const final = AngleSet.measure(world.particles, a.particle(lm(a)), b.particle(lm(b)), b.particle(rm(b)))
+    ok('a Min angle limit holds at rest', final > -0.02, `settled at ${final.toFixed(3)}`)
+  }
+}
+
+section('constraint scenes')
+{
+  for (const [name, build] of [
+    ['tower', towerScene], ['bridge', bridgeScene], ['rope', ropeScene],
+    ['pulley', pulleyScene], ['arm', armScene], ['wrecking ball', stackScene],
+  ] as const) {
+    const world = new World()
+    build(world)
+    let clamped = 0
+    for (let s = 0; s < 900; s++) { world.step(1 / 60); clamped += world.stats.clamped }
+    ok(`${name}: every body stays finite`, world.bodies.every(finite))
+    const b = world.bounds
+    let escape = -Infinity
+    for (const body of world.bodies) {
+      for (let i = 0; i < body.n; i++) {
+        escape = Math.max(escape,
+          b.minX - body.x[i * 2], body.x[i * 2] - b.maxX,
+          b.minY - body.x[i * 2 + 1], body.x[i * 2 + 1] - b.maxY)
+      }
+    }
+    ok(`${name}: nothing escapes the world`, escape <= 1e-9, `${escape.toFixed(3)}`)
+  }
+}
+
+section('lattice bodies')
+{
+  const world = new World()
+  const l = world.add(new SoftBody(lattice(0, 6, 3, 3, 0.8), { particleMass: 0.4 }))
+  ok('a lattice has no triangulation', l.isLattice && l.tris.length === 0)
+  ok('… so shape matching is off by default', !l.shapeMatching)
+  let ok2 = true
+  for (let i = 0; i < l.n; i++) if (!(l.mass[i] > 0) || !Number.isFinite(l.invMass[i])) ok2 = false
+  ok('… and its particles still have finite mass', ok2)
+
+  const s = world.add(new SoftBody(strand(0, 8, 4, 8, 5), { particleMass: 0.3 }))
+  ok('a strand is a lattice too', s.isLattice && s.n === 5)
+  run(world, 5)
+  ok('an unconstrained lattice just falls, without blowing up', finite(l) && finite(s))
 }
 
 section('performance')

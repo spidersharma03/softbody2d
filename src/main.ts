@@ -3,6 +3,7 @@ import { World } from './core/World'
 import { biped, box, disk, lobed, regular, type Shape } from './geom/shapes'
 import { DebugDraw } from './render/DebugDraw'
 import { Renderer } from './render/Renderer'
+import { armScene, bridgeScene, pulleyScene, ropeScene, stackScene, towerScene } from './scenes'
 import { buttons, group, slider, toggle } from './ui/Controls'
 
 const canvas = document.getElementById('view') as HTMLCanvasElement
@@ -52,35 +53,6 @@ function chainScene(): void {
   // rest length: it defaults to the current separation, so the scene starts settled.
   const weight = spawn(box(-3, 1.2, 1.8, 1.2, 4, 3))
   world.addDistance(links[links.length - 1], 1, weight, 1)
-  renderer.sync()
-}
-
-/** Row of boxes joined end to end, both ends pinned — a rope bridge. */
-function bridgeScene(): void {
-  world.clear()
-  colourCursor = 0
-  renderer.sync()
-  const planks: SoftBody[] = []
-  const count = 7
-  for (let i = 0; i < count; i++) {
-    planks.push(spawn(box(-7 + i * 2.3, 9, 1.9, 0.6, 4, 2)))
-  }
-  for (let i = 0; i < planks[0].n; i++) {
-    if (planks[0].x[i * 2] < -7.6) planks[0].setPinned(i, true)
-  }
-  const last = planks[count - 1]
-  for (let i = 0; i < last.n; i++) {
-    if (last.x[i * 2] > 8.4) last.setPinned(i, true)
-  }
-  for (let i = 1; i < count; i++) {
-    // join the right edge of one plank to the left edge of the next
-    const a = planks[i - 1], b = planks[i]
-    let ra = 0, lb = 0
-    for (let k = 0; k < a.n; k++) if (a.x[k * 2] > a.x[ra * 2]) ra = k
-    for (let k = 0; k < b.n; k++) if (b.x[k * 2] < b.x[lb * 2]) lb = k
-    world.addDistance(a, ra, b, lb, { rest: 0.45 })
-  }
-  spawn(disk(0, 13, 1.0, 18))
   renderer.sync()
 }
 
@@ -150,7 +122,23 @@ buttons(gScene, [
   { label: 'Rest shape', onClick: () => { for (const b of world.bodies) b.resetToRest() } },
   { label: 'Reset', onClick: resetScene },
   { label: 'Chain', onClick: chainScene },
-  { label: 'Bridge', onClick: bridgeScene },
+])
+
+const gDemo = group(controls, 'Constraint scenes')
+function loadScene(build: (w: typeof world) => void): void {
+  world.clear()
+  colourCursor = 0
+  renderer.sync()
+  build(world)
+  renderer.sync()
+}
+buttons(gDemo, [
+  { label: 'Tower · shear', onClick: () => loadScene(towerScene) },
+  { label: 'Bridge', onClick: () => loadScene(bridgeScene) },
+  { label: 'Rope · bend', onClick: () => loadScene(ropeScene) },
+  { label: 'Pulley', onClick: () => loadScene(pulleyScene) },
+  { label: 'Arm · limit', onClick: () => loadScene(armScene) },
+  { label: 'Wrecking ball', onClick: () => loadScene(stackScene) },
 ])
 
 const gRun = group(controls, 'Run')
@@ -308,7 +296,7 @@ function frame(now: number): void {
     `particles  ${particles}\n` +
     `triangles  ${tris}\n` +
     `contacts   ${world.contactTotal}\n` +
-    `joints     ${world.distance.liveCount}\n` +
+    `joints     ${world.constraintCount}\n` +
     `step       ${smoothedMs.toFixed(2)} ms`
 
   requestAnimationFrame(frame)

@@ -59,6 +59,15 @@ export interface ConstraintSet {
   /** Clear accumulated XPBD multipliers. Called once at the start of each substep. */
   reset(): void
 
+  /** Drop every constraint in the set. */
+  clear(): void
+
+  /** Drop every constraint touching a body that is being removed. */
+  removeForBody(bodyId: number): void
+
+  /** How many constraints are still attached to live bodies. */
+  readonly liveCount: number
+
   /**
    * One Gauss-Seidel sweep over the whole set.
    * @param maxCorrection furthest a single projection may move a particle; keeps a

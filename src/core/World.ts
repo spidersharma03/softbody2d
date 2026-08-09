@@ -5,7 +5,10 @@ import {
 } from '../collision/NarrowPhase'
 import { solveContactPositions, solveContactVelocities } from '../collision/ContactSolver'
 import { solveArea } from './AreaConstraint'
+import { AngleKind, AngleSet, type AngleOptions } from './constraints/AngleSet'
+import type { ConstraintSet } from './constraints/Constraint'
 import { DistanceKind, DistanceSet, type DistanceOptions } from './constraints/DistanceSet'
+import { PulleySet, type PulleyOptions } from './constraints/PulleySet'
 import { ParticlePool } from './ParticlePool'
 import { matchCluster } from './ShapeMatcher'
 import type { SoftBody } from './SoftBody'
@@ -64,8 +67,14 @@ export class World {
 
   /** every particle in the world, contiguously — bodies hold views into this */
   readonly particles = new ParticlePool()
-  /** distance constraints; they may span two bodies, which is what makes joints work */
+  /** distance / spring links; they may span two bodies, which is what makes joints work */
   readonly distance = new DistanceSet()
+  /** angle constraints — bending, angular joints, and joint limits */
+  readonly angle = new AngleSet()
+  /** rope-over-pulleys constraints */
+  readonly pulley = new PulleySet()
+
+  private readonly sets: ConstraintSet[] = [this.distance, this.angle, this.pulley]
   bounds: Bounds = { minX: -10, maxX: 10, minY: 0, maxY: 14 }
 
   params: WorldParams = {
@@ -144,14 +153,14 @@ export class World {
     const i = this.bodies.indexOf(body)
     if (i < 0) return
     this.bodies.splice(i, 1)
-    this.distance.removeForBody(body.id)
+    for (const set of this.sets) set.removeForBody(body.id)
     this.rebuildParticles()
     this.topologyDirty = true
   }
 
   clear(): void {
     this.bodies.length = 0
-    this.distance.clear()
+    for (const set of this.sets) set.clear()
     this.particles.clear()
     this.topologyDirty = true
     this.grab = null
@@ -178,10 +187,11 @@ export class World {
       b.writeMassToPool()
     })
     const byId = new Map(this.bodies.map(b => [b.id, b]))
-    this.distance.rebind((bodyId, local) => {
+    const resolve = (bodyId: number, local: number) => {
       const b = byId.get(bodyId)
       return b ? b.particle(local) : -1
-    })
+    }
+    for (const set of this.sets) set.rebind(resolve)
   }
 
   // ------------------------------------------------------------------ constraints
@@ -199,13 +209,70 @@ export class World {
     const rest = opts.rest ?? Math.hypot(x[ga * 2] - x[gb * 2], x[ga * 2 + 1] - x[gb * 2 + 1])
     return this.distance.add(
       a.id, la, ga, b.id, lb, gb,
-      rest, opts.compliance ?? 0, opts.kind ?? DistanceKind.Equality,
+      rest, opts.compliance ?? 0, opts.kind ?? DistanceKind.Equality, opts.damping ?? 0,
     )
   }
 
   /** Weld two particles together — a distance constraint with zero rest length. */
   addPin(a: SoftBody, la: number, b: SoftBody, lb: number, compliance = 0): number {
     return this.addDistance(a, la, b, lb, { rest: 0, compliance })
+  }
+
+  /**
+   * A spring between two particles: a distance link that is allowed to give.
+   * There is no separate spring type — a spring IS a compliant distance
+   * constraint, and saying so keeps one code path instead of two.
+   */
+  addSpring(
+    a: SoftBody, la: number, b: SoftBody, lb: number,
+    compliance: number, damping = 0, rest?: number,
+  ): number {
+    return this.addDistance(a, la, b, lb, { rest, compliance, damping })
+  }
+
+  /**
+   * Constrain the angle at `hinge` between the arms to `a` and `c`.
+   * Within one body this is a bending constraint; across bodies it is an
+   * angular joint; with a Min or Max kind it is a joint limit.
+   */
+  addAngle(
+    a: SoftBody, la: number,
+    hinge: SoftBody, lh: number,
+    c: SoftBody, lc: number,
+    opts: AngleOptions = {},
+  ): number {
+    const ga = a.particle(la), gh = hinge.particle(lh), gc = c.particle(lc)
+    const rest = opts.rest ?? AngleSet.measure(this.particles, ga, gh, gc)
+    return this.angle.add(
+      [a.id, hinge.id, c.id], [la, lh, lc], [ga, gh, gc],
+      rest, opts.compliance ?? 0, opts.kind ?? AngleKind.Equality,
+    )
+  }
+
+  /**
+   * A rope of fixed total length from `a` over pulley `p`, and from `b` over
+   * pulley `q`. The pulley particles are normally pinned.
+   */
+  addPulley(
+    a: SoftBody, la: number, p: SoftBody, lp: number,
+    b: SoftBody, lb: number, q: SoftBody, lq: number,
+    opts: PulleyOptions = {},
+  ): number {
+    const ga = a.particle(la), gp = p.particle(lp)
+    const gb = b.particle(lb), gq = q.particle(lq)
+    const ratio = opts.ratio ?? 1
+    const length = opts.length ?? PulleySet.measure(this.particles, ga, gp, gb, gq, ratio)
+    return this.pulley.add(
+      [a.id, p.id, b.id, q.id], [la, lp, lb, lq], [ga, gp, gb, gq],
+      length, ratio, opts.compliance ?? 0,
+    )
+  }
+
+  /** Total live constraints across every set. */
+  get constraintCount(): number {
+    let n = 0
+    for (const set of this.sets) n += set.liveCount
+    return n
   }
 
   markTopologyDirty(): void {
@@ -255,7 +322,23 @@ export class World {
       }
     }
     // A cell about the size of one triangle keeps buckets short in both directions.
-    this.broad.cellSize = count > 0 ? Math.max(0.05, edgeSum / count) : 1
+    // The same length also sets the CFL budgets used all over the step, so a world
+    // made only of trusses and ropes — which have no triangles at all — must still
+    // produce a sensible number. Fall back to the particle spacing there, or every
+    // budget silently keys off an arbitrary 1.0.
+    let scaleSum = edgeSum
+    let scaleCount = count
+    for (const b of this.bodies) {
+      if (!b.isLattice || b.n < 2) continue
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+      for (let i = 0; i < b.n; i++) {
+        minX = Math.min(minX, b.rest[i * 2]); maxX = Math.max(maxX, b.rest[i * 2])
+        minY = Math.min(minY, b.rest[i * 2 + 1]); maxY = Math.max(maxY, b.rest[i * 2 + 1])
+      }
+      scaleSum += Math.max(maxX - minX, maxY - minY) / Math.sqrt(b.n)
+      scaleCount += 1
+    }
+    this.broad.cellSize = scaleCount > 0 ? Math.max(0.05, scaleSum / scaleCount) : 1
     this.buildSelfExclusions()
     this.topologyDirty = false
   }
@@ -530,6 +613,7 @@ export class World {
   private shapeMatch(alphaSub: number): void {
     const beta = this.params.beta
     for (const b of this.bodies) {
+      if (!b.shapeMatching) continue
       b.goal.fill(0)
       b.goalW.fill(0)
       for (const cl of b.clusters) matchCluster(cl, b.x, b.mass, beta, b.goal, b.goalW)
@@ -616,13 +700,14 @@ export class World {
       this.narrowPhase()
 
       // XPBD multipliers accumulate within a substep and start fresh in the next.
-      this.distance.reset()
+      for (const set of this.sets) set.reset()
 
       for (let it = 0; it < iterations; it++) {
         this.shapeMatch(alphaSub)
         // Structural constraints come after shape matching, so a joint is not
         // immediately torn apart by each body pulling toward its own rest pose.
-        this.distance.solve(this.particles, h, cflStep * World.CONSTRAINT_BUDGET)
+        const budget = cflStep * World.CONSTRAINT_BUDGET
+        for (const set of this.sets) set.solve(this.particles, h, budget)
         for (const b of this.bodies) {
           solveArea(b.x, b.invMass, b.outline, b.restArea, p.areaStiffness, p.pressure)
         }

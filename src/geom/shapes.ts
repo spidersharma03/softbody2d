@@ -174,6 +174,41 @@ export function biped(cx: number, cy: number, scale = 1, arcSegments = 18): Shap
 }
 
 /**
+ * A bare grid of particles with no surface: no outline, no triangulation.
+ *
+ * This is the raw material for a truss. Its shape comes entirely from the
+ * constraints you attach, which is the point — it is where bending and shear
+ * constraints have something to hold that shape matching is not already holding.
+ *
+ * Particle (col, row) is at index `row * cols + col`.
+ */
+export function lattice(cx: number, cy: number, cols: number, rows: number, spacing: number): Shape {
+  const points: number[] = []
+  const w = (cols - 1) * spacing
+  const h = (rows - 1) * spacing
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      points.push(cx - w / 2 + c * spacing, cy - h / 2 + r * spacing)
+    }
+  }
+  return { points, outline: [], tris: [] }
+}
+
+/**
+ * Chain of particles in a line — the raw material for a rope.
+ * Held together by distance constraints, and given stiffness by angle
+ * constraints between consecutive triples.
+ */
+export function strand(x0: number, y0: number, x1: number, y1: number, count: number): Shape {
+  const points: number[] = []
+  for (let i = 0; i < count; i++) {
+    const t = count === 1 ? 0 : i / (count - 1)
+    points.push(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t)
+  }
+  return { points, outline: [], tris: [] }
+}
+
+/**
  * Symmetric lobed body — a peanut at two lobes, a clover at three.
  *
  * The counterpart to `pebble`, and concave for a stated reason rather than by

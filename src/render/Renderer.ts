@@ -87,8 +87,13 @@ export class Renderer {
 
   private updateLinks(): void {
     const d = this.world.distance
+    const ang = this.world.angle
+    const pul = this.world.pulley
     let need = 0
     d.forEachLive(() => { need += 2 })
+    // an angle constraint is drawn as its two arms, a pulley as its two ropes
+    ang.forEachLive(() => { need += 4 })
+    pul.forEachLive(() => { need += 4 })
 
     if (need > this.linkCap) {
       this.linkCap = Math.max(need, this.linkCap * 2, 32)
@@ -106,6 +111,18 @@ export class Renderer {
     d.forEachLive((ia, ib) => {
       attr.setXYZ(v++, px[ia * 2], px[ia * 2 + 1], 0)
       attr.setXYZ(v++, px[ib * 2], px[ib * 2 + 1], 0)
+    })
+    ang.forEachLive((ia, ib, ic) => {
+      attr.setXYZ(v++, px[ia * 2], px[ia * 2 + 1], 0)
+      attr.setXYZ(v++, px[ib * 2], px[ib * 2 + 1], 0)
+      attr.setXYZ(v++, px[ib * 2], px[ib * 2 + 1], 0)
+      attr.setXYZ(v++, px[ic * 2], px[ic * 2 + 1], 0)
+    })
+    pul.forEachLive((ia, ip, ib, iq) => {
+      attr.setXYZ(v++, px[ia * 2], px[ia * 2 + 1], 0)
+      attr.setXYZ(v++, px[ip * 2], px[ip * 2 + 1], 0)
+      attr.setXYZ(v++, px[ib * 2], px[ib * 2 + 1], 0)
+      attr.setXYZ(v++, px[iq * 2], px[iq * 2 + 1], 0)
     })
     attr.needsUpdate = true
     this.links.geometry.setDrawRange(0, v)
@@ -126,6 +143,24 @@ export class Renderer {
   }
 
   private makeView(body: SoftBody): BodyView {
+    // A lattice has no triangulation and no outline. Its constraint lines already
+    // carry the shape, so only the nodes are added here.
+    if (body.isLattice) {
+      const positions = new Float32Array(body.n * 3)
+      const geom = new THREE.BufferGeometry()
+      geom.setAttribute('position', new THREE.BufferAttribute(positions, 3))
+      const nodes = new THREE.Points(geom, new THREE.PointsMaterial({
+        color: new THREE.Color(body.color), size: 6, sizeAttenuation: false,
+      }))
+      nodes.position.z = 0.02
+      this.root.add(nodes)
+      return {
+        body, mesh: nodes as unknown as THREE.Mesh,
+        outline: nodes as unknown as THREE.LineLoop,
+        positions, outlinePositions: positions,
+      }
+    }
+
     const positions = new Float32Array(body.n * 3)
     const geom = new THREE.BufferGeometry()
     geom.setAttribute('position', new THREE.BufferAttribute(positions, 3))
@@ -165,8 +200,10 @@ export class Renderer {
       this.root.remove(view.mesh, view.outline)
       view.mesh.geometry.dispose()
       ;(view.mesh.material as THREE.Material).dispose()
-      view.outline.geometry.dispose()
-      ;(view.outline.material as THREE.Material).dispose()
+      if (view.outline !== (view.mesh as unknown as THREE.LineLoop)) {
+        view.outline.geometry.dispose()
+        ;(view.outline.material as THREE.Material).dispose()
+      }
       this.views.delete(id)
     }
     this.updateWalls(this.world.bounds)
@@ -179,6 +216,10 @@ export class Renderer {
       for (let i = 0; i < body.n; i++) {
         positions[i * 3] = body.x[i * 2]
         positions[i * 3 + 1] = body.x[i * 2 + 1]
+      }
+      if (body.isLattice) {
+        view.mesh.geometry.getAttribute('position').needsUpdate = true
+        continue
       }
       for (let i = 0; i < body.outline.length; i++) {
         const p = body.outline[i]

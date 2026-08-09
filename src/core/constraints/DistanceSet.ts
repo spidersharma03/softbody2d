@@ -22,6 +22,13 @@ export interface DistanceOptions {
   rest?: number
   /** inverse stiffness in m/N. 0 is rigid; larger is springier. */
   compliance?: number
+  /**
+   * Damping along the constraint direction. With a non-zero compliance this
+   * turns the link into a spring-damper: compliance sets how far it gives,
+   * damping sets how quickly it stops ringing. Ignored when compliance is 0,
+   * since a rigid link has no oscillation to damp.
+   */
+  damping?: number
   kind?: DistanceKind
 }
 
@@ -55,6 +62,7 @@ export class DistanceSet implements ConstraintSet {
 
   private rest = new Float64Array(0)
   private compliance = new Float64Array(0)
+  private damping = new Float64Array(0)
   private kind = new Uint8Array(0)
   private lambda = new Float64Array(0)
   private alive = new Uint8Array(0)
@@ -70,6 +78,7 @@ export class DistanceSet implements ConstraintSet {
     this.localA = gi(this.localA); this.localB = gi(this.localB)
     this.ia = gi(this.ia); this.ib = gi(this.ib)
     this.rest = gf(this.rest); this.compliance = gf(this.compliance)
+    this.damping = gf(this.damping)
     this.kind = gu(this.kind); this.alive = gu(this.alive)
     this.lambda = gf(this.lambda)
     this.cap = cap
@@ -83,7 +92,7 @@ export class DistanceSet implements ConstraintSet {
   add(
     bodyA: number, localA: number, ga: number,
     bodyB: number, localB: number, gb: number,
-    rest: number, compliance: number, kind: DistanceKind,
+    rest: number, compliance: number, kind: DistanceKind, damping = 0,
   ): number {
     this.ensure(this.size + 1)
     const i = this.size++
@@ -91,6 +100,7 @@ export class DistanceSet implements ConstraintSet {
     this.bodyB[i] = bodyB; this.localB[i] = localB; this.ib[i] = gb
     this.rest[i] = rest
     this.compliance[i] = compliance
+    this.damping[i] = damping
     this.kind[i] = kind
     this.lambda[i] = 0
     this.alive[i] = 1
@@ -142,6 +152,7 @@ export class DistanceSet implements ConstraintSet {
    */
   solve(pool: ParticlePool, h: number, maxCorrection: number): void {
     const x = pool.x
+    const prev = pool.prev
     const w = pool.invMass
     const invH2 = 1 / (h * h)
 
@@ -168,7 +179,23 @@ export class DistanceSet implements ConstraintSet {
       const ny = dy / len
 
       const at = this.compliance[i] * invH2
-      let dl = (-c - at * this.lambda[i]) / (wsum + at)
+
+      // XPBD damped constraint. gamma folds a velocity term into the projection:
+      // the numerator gains the motion already made along the constraint this
+      // substep, so the link resists opening and closing rather than only being
+      // in the wrong place. gamma is zero for a rigid link, which has nothing to
+      // damp, and the whole thing reduces to the undamped form.
+      const gamma = at > 0 ? (at * this.damping[i]) / h : 0
+      let numer = -c - at * this.lambda[i]
+      let denom = wsum + at
+      if (gamma > 0) {
+        const dax = x[a * 2] - prev[a * 2], day = x[a * 2 + 1] - prev[a * 2 + 1]
+        const dbx = x[b * 2] - prev[b * 2], dby = x[b * 2 + 1] - prev[b * 2 + 1]
+        numer -= gamma * (nx * (dax - dbx) + ny * (day - dby))
+        denom = (1 + gamma) * wsum + at
+      }
+      let dl = numer / denom
+
       // dl is a Lagrange multiplier; dl * wsum is the distance the pair closes.
       const move = Math.abs(dl) * wsum
       if (move > maxCorrection) dl *= maxCorrection / move

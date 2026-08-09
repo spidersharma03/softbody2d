@@ -22,6 +22,20 @@ The panel exposes the stiffness knobs (α, β, cluster size), the area constrain
 contact parameters, the solver's substep/iteration counts, and debug overlays for
 the triangulation, particles, goal shape and contact points.
 
+**Constraint scenes**, each built so one option visibly makes or breaks it:
+
+- **Tower · shear** — braced beside unbraced, same off-centre load. The braced one
+  keeps its full height (6.30); the unbraced one folds flat (1.05), every cell
+  shearing into a parallelogram at no cost.
+- **Rope · bend** — four horizontal cantilevers of rising bend stiffness; tip
+  droop goes 4.62 → 0.25. Held out sideways on purpose: a rope hung vertically is
+  pulled straight by gravity whatever its stiffness, so it shows nothing.
+- **Pulley** — a 1× effort lifts a 2.5× load at 3:1 advantage, the load rising a
+  third as far as the effort descends.
+- **Arm · limit** — an elbow with a Min angle limit that folds one way only.
+- **Bridge**, **Wrecking ball** — trusses, jointed decks, and a Max-distance rope
+  that pulls when taut and goes slack otherwise.
+
 ## How it works
 
 A body is N point masses plus a stored rest shape. There are no springs. Every
@@ -93,11 +107,38 @@ substep or iteration count — with raw PBD stiffness, moving the substeps slide
 silently changes the material. Compliance 0 reduces exactly to PBD, and for a
 distance constraint the whole thing collapses to the classic Verlet formula.
 
-`DistanceSet` is the first type: equality (a rigid link, or a pin at rest 0) plus
-max and min inequality kinds for rope limits and spacers. Constraints may span
-two bodies, which is what makes joints work. Bend, shear, and stretch constraints
-slot in as new typed sets — see `src/core/constraints/Constraint.ts` for the
+Three constraint types, each a typed batch of flat arrays solved in one tight
+loop. All support Min/Max inequality kinds as well as equality, so a limit is one
+early exit rather than a separate type.
+
+| Type | Particles | Serves |
+|---|---|---|
+| `DistanceSet` | 2 | links, pins (rest 0), **springs** (compliance + damping), rope limits (Max), spacers (Min), **shear** braces on a lattice diagonal |
+| `AngleSet` | 3 | **bending** along a chain, angular joints, joint limits |
+| `PulleySet` | 4 | a rope of fixed length over two pulleys, with mechanical advantage |
+
+A **spring is a compliant distance link**, not a separate type — compliance sets
+how far it gives, damping how fast it stops ringing. **Shear** bracing is a
+distance constraint on a cell diagonal. Saying so keeps one code path instead of
+three near-identical ones.
+
+`AngleSet` measures the **turn** angle (0 when straight), not the included angle
+(π when straight). That matters: π is the branch cut of the wrap, so with the
+included angle a straight chain sits on the discontinuity and a limit meant to
+stop hyperextension lands on the wrong side and drives the joint the wrong way.
+
+New types slot in the same way — see `src/core/constraints/Constraint.ts` for the
 recipe and the `Σ ∇ᵢC = 0` invariant that catches sign errors.
+
+### Lattices
+
+A `lattice` or `strand` shape has particles but no triangulation and no outline,
+and its form comes entirely from constraints — that is where bending and shear
+have something to hold that shape matching is not already holding. Such a body
+turns shape matching off by default (the two mechanisms fight) and uses uniform
+particle mass, since area means nothing without triangles. It also takes part in
+no body-body collision, so loads must be **bolted on with a constraint, not
+rested on top**.
 
 Particles live in one contiguous `ParticlePool`; each body holds subarray views
 with local indexing, so body-local code is unchanged while a constraint is just a

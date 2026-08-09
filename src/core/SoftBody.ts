@@ -16,6 +16,14 @@ export interface SoftBodyOptions {
   clusterFraction?: number
   /** how far neighbouring clusters overlap, as a fraction of the cluster side */
   clusterOverlap?: number
+  /**
+   * Whether shape matching holds this body together. Turn it off for structures
+   * whose form comes from constraints instead — a truss, a rope, a lattice.
+   * Running both mechanisms on the same body makes them fight.
+   */
+  shapeMatching?: boolean
+  /** mass per particle for bodies with no triangulation, where area means nothing */
+  particleMass?: number
 }
 
 let nextId = 1
@@ -74,6 +82,11 @@ export class SoftBody {
   /** per-particle pin flag; pinned particles have invMass 0 */
   readonly pinned: Uint8Array
 
+  /** false for constraint-held structures (trusses, ropes) — see SoftBodyOptions */
+  readonly shapeMatching: boolean
+  /** true when the body is a bare particle network with no surface */
+  readonly isLattice: boolean
+
   /** body AABB, refreshed by updateAABB() */
   minX = 0; minY = 0; maxX = 0; maxY = 0
 
@@ -99,6 +112,18 @@ export class SoftBody {
     this.outline = Int32Array.from(outline)
 
     this.restArea = polygonArea(this.rest, this.outline)
+    this.isLattice = this.tris.length === 0
+    this.shapeMatching = opts.shapeMatching ?? !this.isLattice
+
+    if (this.isLattice) {
+      // No triangles means no area, so area-weighted mass is meaningless and would
+      // divide by zero. A bare particle network gets uniform mass instead.
+      this.restMass.fill(opts.particleMass ?? density)
+      this.clusterFraction = 0
+      this.clusterOverlap = opts.clusterOverlap ?? 0.5
+      this.rebuildClusters(0, this.clusterOverlap)
+      return
+    }
 
     // Distribute mass by the triangle area each particle touches, so a hub
     // particle is not artificially light next to the dense outline ring.
