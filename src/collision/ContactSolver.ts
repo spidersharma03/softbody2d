@@ -242,6 +242,8 @@ export function solveContactVelocities(
   v: Float64Array, w: Float64Array,
   contacts: Contact[], count: number,
   restitution: number, friction: number, h: number,
+  /** friction for contacts on steep surfaces (normal closer to horizontal than vertical) */
+  wallFriction = friction,
 ): void {
   const bounceThreshold = 2 * 9.81 * h
   for (let i = 0; i < count; i++) {
@@ -269,7 +271,8 @@ export function solveContactVelocities(
       applyImpulse(v, w, c, c.nx, c.ny, -(excess < pushed ? excess : pushed))
     }
 
-    if (friction <= 0) continue
+    const mu = c.ny > -0.5 && c.ny < 0.5 ? wallFriction : friction
+    if (mu <= 0) continue
 
     // Coulomb friction. The positional correction along the normal stands in for
     // the normal impulse; lambdaN/h converts it to a velocity budget.
@@ -279,7 +282,7 @@ export function solveContactVelocities(
     if (vt < 0) { tx = -tx; ty = -ty; vt = -vt }
     if (vt < 1e-9) continue
 
-    const budget = (friction * c.lambdaN) / h
+    const budget = (mu * c.lambdaN) / h
     applyImpulse(v, w, c, tx, ty, -(vt < budget ? vt : budget))
   }
 }

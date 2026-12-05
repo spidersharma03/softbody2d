@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+    <title>Gloop — a wobbly way home</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Bagel+Fat+One&family=Gabarito:wght@500;700;900&display=swap" rel="stylesheet" />
+    <style>
+      :root {
+        --cream: #f6ead2;
+        --paper: #fbf3e0;
+        --ink: #2b1d1f;
+        --cocoa: #3a2a2a;
+        --caramel: #e9b872;
+        --lime: #8fdc4a;
+        --lime-deep: #4f9a1f;
+        --cherry: #e5484d;
+        --gold: #ffc93c;
+        --display: "Bagel Fat One", "Arial Rounded MT Bold", ui-rounded, system-ui, sans-serif;
+        --body: "Gabarito", ui-rounded, "Trebuchet MS", system-ui, sans-serif;
+      }
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0; height: 100%; overflow: hidden;
+        background: var(--cream); color: var(--ink);
+        font: 500 15px/1.35 var(--body);
+        -webkit-user-select: none; user-select: none; touch-action: none;
+      }
+      #view { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+      [hidden] { display: none !important; }
+
+      /* ---------------------------------------------------------------- hud */
+      #hud {
+        position: fixed; inset: 14px 16px auto 16px;
+        display: flex; align-items: center; gap: 12px; pointer-events: none;
+      }
+      .pill {
+        display: flex; align-items: baseline; gap: 9px;
+        padding: 7px 15px 6px; border-radius: 999px;
+        background: var(--paper); border: 2.5px solid var(--ink);
+        box-shadow: 0 4px 0 var(--ink);
+      }
+      #hud-level { font: 400 22px/1 var(--display); color: var(--lime-deep); }
+      #hud-name { font-weight: 900; letter-spacing: 0.01em; }
+      #hud-time { font: 400 20px/1 var(--display); font-variant-numeric: tabular-nums; min-width: 4.2ch; }
+      #hud-stars i, .stars i, #win-stars i { font-style: normal; color: #d8c8a4; }
+      #hud-stars i.on, .stars i.on, #win-stars i.on { color: var(--gold); -webkit-text-stroke: 1.2px #a36f00; }
+      #hud-stars { font-size: 20px; letter-spacing: 2px; line-height: 1; }
+      #hud-deaths { font-weight: 700; color: var(--cherry); }
+      .spacer { flex: 1; }
+      .ghost {
+        pointer-events: auto; cursor: pointer; font: 700 13px/1 var(--body); color: var(--ink);
+        padding: 9px 13px 8px; border-radius: 999px; background: var(--paper);
+        border: 2.5px solid var(--ink); box-shadow: 0 4px 0 var(--ink);
+        transition: transform 0.08s, box-shadow 0.08s;
+      }
+      .ghost:hover { transform: translateY(-1px); box-shadow: 0 5px 0 var(--ink); }
+      .ghost:active { transform: translateY(4px); box-shadow: 0 0 0 var(--ink); }
+      .ghost kbd { font: inherit; opacity: 0.5; margin-left: 5px; }
+
+      #hint {
+        position: fixed; left: 50%; top: 74px; transform: translateX(-50%);
+        padding: 9px 20px 8px; border-radius: 14px; white-space: nowrap;
+        background: var(--ink); color: var(--paper); font-weight: 700; font-size: 16px;
+        pointer-events: none; opacity: 0;
+      }
+      #hint.fade { animation: hint 6s ease forwards; }
+      @keyframes hint {
+        0% { opacity: 0; transform: translate(-50%, -14px) rotate(-1deg); }
+        8%, 78% { opacity: 1; transform: translate(-50%, 0) rotate(-1deg); }
+        100% { opacity: 0; transform: translate(-50%, 0) rotate(-1deg); }
+      }
+
+      #banner {
+        position: fixed; left: 50%; top: 38%; transform: translate(-50%, -50%) rotate(-4deg);
+        font: 400 clamp(40px, 9vw, 110px)/1 var(--display); color: var(--cherry);
+        -webkit-text-stroke: 3px var(--ink); paint-order: stroke fill;
+        text-shadow: 0 7px 0 var(--ink); pointer-events: none; text-transform: uppercase;
+        animation: splat 0.35s cubic-bezier(0.2, 1.6, 0.4, 1);
+      }
+      @keyframes splat { from { transform: translate(-50%, -50%) rotate(8deg) scale(0.2); } }
+
+      /* --------------------------------------------------------------- menu */
+      #menu {
+        position: fixed; inset: 0; overflow-y: auto;
+        display: grid; place-items: center; padding: 28px 20px 36px;
+        background:
+          radial-gradient(circle at 20% 0%, rgba(143, 220, 74, 0.28), transparent 42%),
+          radial-gradient(circle at 92% 96%, rgba(255, 143, 179, 0.3), transparent 45%),
+          radial-gradient(rgba(214, 180, 120, 0.35) 1.6px, transparent 1.8px) 0 0 / 22px 22px,
+          var(--cream);
+      }
+      .sheet { width: min(980px, 100%); }
+      .masthead { display: flex; align-items: flex-end; gap: 22px; flex-wrap: wrap; margin-bottom: 22px; }
+      h1 {
+        margin: 0; font: 400 clamp(72px, 15vw, 168px)/0.8 var(--display); letter-spacing: -0.02em;
+        color: var(--lime); -webkit-text-stroke: 5px var(--ink); paint-order: stroke fill;
+        text-shadow: 0 10px 0 var(--ink);
+        transform-origin: 50% 100%; animation: wobble 2.6s ease-in-out infinite;
+      }
+      @keyframes wobble {
+        0%, 100% { transform: scale(1, 1) skewX(0deg); }
+        25% { transform: scale(1.03, 0.95) skewX(-2deg); }
+        50% { transform: scale(0.98, 1.04) skewX(0deg); }
+        75% { transform: scale(1.02, 0.97) skewX(2deg); }
+      }
+      .tag { flex: 1; min-width: 220px; padding-bottom: 14px; }
+      .tag p { margin: 0 0 12px; font-size: 19px; font-weight: 700; max-width: 30ch; }
+      .tag small { display: block; font-size: 14px; font-weight: 500; opacity: 0.72; line-height: 1.6; }
+      .tag kbd {
+        font: 700 12px/1 var(--body); padding: 3px 6px 2px; border-radius: 6px;
+        border: 2px solid var(--ink); background: var(--paper); box-shadow: 0 2px 0 var(--ink);
+      }
+      .row { display: flex; align-items: center; gap: 16px; margin-bottom: 18px; flex-wrap: wrap; }
+      #play {
+        cursor: pointer; font: 400 26px/1 var(--display); color: var(--ink);
+        padding: 15px 30px 13px; border-radius: 18px; background: var(--gold);
+        border: 3px solid var(--ink); box-shadow: 0 7px 0 var(--ink);
+        transition: transform 0.08s, box-shadow 0.08s;
+      }
+      #play:hover { transform: translateY(-2px) rotate(-1deg); box-shadow: 0 9px 0 var(--ink); }
+      #play:active { transform: translateY(7px); box-shadow: 0 0 0 var(--ink); }
+      #total { font-size: 17px; font-weight: 700; }
+      #total b { font: 400 26px/1 var(--display); color: #b27a00; }
+      .row a { margin-left: auto; color: var(--ink); font-weight: 700; font-size: 14px; }
+
+      #grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 14px; }
+      @media (max-width: 820px) { #grid { grid-template-columns: repeat(2, 1fr); } }
+      .card {
+        position: relative; cursor: pointer; text-align: left; color: var(--ink); font: inherit;
+        display: grid; gap: 3px; padding: 14px 14px 12px; border-radius: 16px;
+        background: var(--paper); border: 3px solid var(--ink); box-shadow: 0 6px 0 var(--ink);
+        transform: rotate(calc((var(--i) * 37deg) * 0.02 - 0.5deg));
+        transition: transform 0.1s, box-shadow 0.1s;
+        animation: deal 0.5s cubic-bezier(0.2, 1.4, 0.4, 1) backwards;
+        animation-delay: calc(var(--i) * 45ms);
+      }
+      @keyframes deal { from { opacity: 0; transform: translateY(26px) rotate(-6deg) scale(0.9); } }
+      .card:hover:not(.locked) { transform: translateY(-4px) rotate(-1.5deg); box-shadow: 0 10px 0 var(--ink); }
+      .card:active:not(.locked) { transform: translateY(6px); box-shadow: 0 0 0 var(--ink); }
+      .card .num { font: 400 34px/1 var(--display); color: var(--lime-deep); }
+      .card .name { font-weight: 900; font-size: 15px; min-height: 2.5em; }
+      .card .stars { font-size: 19px; letter-spacing: 2px; line-height: 1; }
+      .card .best { font-size: 12.5px; font-weight: 700; opacity: 0.6; font-variant-numeric: tabular-nums; }
+      .card.next { background: #eaffd3; }
+      .card.next::after {
+        content: "next"; position: absolute; right: -8px; top: -11px; transform: rotate(8deg);
+        font: 400 14px/1 var(--display); padding: 5px 9px 4px; border-radius: 9px;
+        background: var(--cherry); color: #fff; border: 2.5px solid var(--ink);
+      }
+      .card.locked { cursor: default; background: #eadfc6; box-shadow: 0 6px 0 #9c8f78; border-color: #9c8f78; color: #9c8f78; }
+      .card.locked .num { color: #b9ab8f; }
+
+      /* ---------------------------------------------------------------- win */
+      #win { position: fixed; inset: 0; display: grid; place-items: center; background: rgba(43, 29, 31, 0.42); }
+      .panel {
+        width: min(440px, calc(100% - 32px)); text-align: center; padding: 26px 26px 24px;
+        border-radius: 26px; background: var(--paper); border: 4px solid var(--ink);
+        box-shadow: 0 12px 0 var(--ink); transform: rotate(-1.5deg);
+      }
+      #win.pop .panel { animation: pop 0.45s cubic-bezier(0.2, 1.7, 0.4, 1); }
+      @keyframes pop { from { transform: rotate(6deg) scale(0.4); opacity: 0; } }
+      #win-title { margin: 0 0 6px; font: 400 44px/1 var(--display); color: var(--lime-deep); }
+      #win-stars { font-size: 66px; line-height: 1.05; letter-spacing: 6px; }
+      #win.pop #win-stars i { display: inline-block; animation: star 0.5s cubic-bezier(0.2, 2, 0.4, 1) backwards; }
+      #win.pop #win-stars i:nth-child(1) { animation-delay: 0.25s; }
+      #win.pop #win-stars i:nth-child(2) { animation-delay: 0.42s; }
+      #win.pop #win-stars i:nth-child(3) { animation-delay: 0.59s; }
+      @keyframes star { from { transform: scale(0) rotate(-90deg); } }
+      .times { display: flex; justify-content: center; align-items: baseline; gap: 14px; margin: 4px 0 20px; }
+      #win-time { font: 400 34px/1 var(--display); font-variant-numeric: tabular-nums; }
+      #win-best { font-weight: 700; opacity: 0.6; }
+      #win-best.new { opacity: 1; color: #fff; background: var(--cherry); padding: 4px 10px 3px; border-radius: 9px; border: 2.5px solid var(--ink); transform: rotate(-4deg); }
+      .actions { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; }
+      .actions .primary { background: var(--gold); font-size: 16px; padding: 12px 20px 11px; }
+
+      /* -------------------------------------------------------------- touch */
+      #pad { display: none; }
+      @media (pointer: coarse) {
+        #pad { display: block; }
+        #pad button {
+          position: fixed; bottom: 22px; width: 74px; height: 74px; border-radius: 50%;
+          font: 400 28px/1 var(--display); color: var(--ink); background: rgba(251, 243, 224, 0.85);
+          border: 3px solid var(--ink); box-shadow: 0 5px 0 var(--ink);
+        }
+        #t-left { left: 22px; } #t-right { left: 110px; }
+        #t-jump { right: 22px; background: var(--gold) !important; } #t-squish { right: 110px; }
+        .ghost kbd { display: none; }
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="view"></canvas>
+
+    <div id="hud">
+      <div class="pill"><span id="hud-level">01</span><span id="hud-name"></span></div>
+      <div class="pill"><span id="hud-time">0:00.0</span><span id="hud-stars"></span></div>
+      <span id="hud-deaths"></span>
+      <span class="spacer"></span>
+      <button class="ghost" id="btn-retry">retry<kbd>R</kbd></button>
+      <button class="ghost" id="btn-menu">levels<kbd>Esc</kbd></button>
+      <button class="ghost" id="btn-mute">sound on</button>
+    </div>
+    <div id="hint"></div>
+    <div id="banner" hidden></div>
+
+    <div id="pad">
+      <button id="t-left">◀</button><button id="t-right">▶</button>
+      <button id="t-squish">▼</button><button id="t-jump">▲</button>
+    </div>
+
+    <div id="win" hidden>
+      <div class="panel">
+        <h2 id="win-title"></h2>
+        <div id="win-stars"></div>
+        <div class="times"><span id="win-time"></span><span id="win-best"></span></div>
+        <div class="actions">
+          <button class="ghost" id="win-menu">levels</button>
+          <button class="ghost" id="win-retry">again<kbd>R</kbd></button>
+          <button class="ghost primary" id="win-next">Next level</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="menu">
+      <div class="sheet">
+        <div class="masthead">
+          <h1>Gloop</h1>
+          <div class="tag">
+            <p>A small green jelly, a long wobble home, and ten rooms in the way.</p>
+            <small>
+              <kbd>←</kbd> <kbd>→</kbd> roll &nbsp;·&nbsp; <kbd>space</kbd> jump (hold for higher) &nbsp;·&nbsp;
+              <kbd>↓</kbd> squish small<br />Grab the three stars in each room. Beat your own time.
+            </small>
+          </div>
+        </div>
+        <div class="row">
+          <button id="play">Play</button>
+          <span id="total"></span>
+          <a href="./index.html">physics sandbox →</a>
+        </div>
+        <div id="grid"></div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/game/main.ts"></script>
+  </body>
+</html>

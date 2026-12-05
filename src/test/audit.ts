@@ -66,6 +66,8 @@ export function audit(world: World): Audit {
   for (let i = 0; i < bodies.length; i++) {
     const A = poly(bodies[i])
     for (let j = i + 1; j < bodies.length; j++) {
+      // fixed bodies never collide with each other; level geometry is built from slabs that touch
+      if (bodies[i].isStatic && bodies[j].isStatic) continue
       const g = pairGap(A, poly(bodies[j]), 0, 0.25)
       if (g < 0) out.overlaps++
       else if (g < out.minGap) out.minGap = g

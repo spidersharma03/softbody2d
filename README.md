@@ -10,8 +10,34 @@ npm run dev      # http://localhost:5173
 npm test         # headless solver checks (171)
 npm run stress   # explosion hunter: sweeps parameters, shapes, drags, piles
 npm run torture  # tries to force an overlap or a blow-up; audits every frame
+npm run levels   # builds and bot-plays every level of the game
 npm run build    # typecheck + production bundle
 ```
+
+## Gloop — the game
+
+`http://localhost:5173/game.html` is a ten-level platformer built on the engine:
+a small green jelly rolling, jumping and squishing its way home.
+
+**← →** roll · **Space** jump (hold for higher) · **↓** squish small · **R** retry
+· **Esc** levels · **M** mute. Each room has three stars and keeps your best time;
+dying puts you straight back at the start.
+
+Everything solid is a soft body. Fixed geometry is a body with every particle
+pinned (`body.pinAll()`); a moving platform, lift or door is the same body with a
+velocity (`body.kinematic`), so contacts see it coming and friction carries
+whatever rides on it. The levels use distance joints for a rope bridge, a `Max`
+joint as a wrecking ball's rope, a single pinned particle as a pivot, and
+per-body `alpha`/`beta` so a wobbly character can stand on a firm crate. The
+player is an ordinary body: input only ever edits its particles' *velocities*
+between steps, so every guarantee below holds for it too.
+
+`npm run levels` checks that each level is built without overlaps, that the
+overlap audit stays clean while it is played, and that it can actually be
+finished — by a scripted bot using the same four inputs a person has.
+
+Code is in `src/game/` (`levels.ts` is the level data, `Level.ts` the builders
+and rules, `Player.ts` the controller, `Draw.ts` the canvas renderer).
 
 ## Controls
 
@@ -237,6 +263,7 @@ src/collision/  Proximity (point/segment, continuous test), ContactSolver, Valid
 src/geom/       triangulation, shape builders
 src/render/     three.js renderer, debug overlays
 src/ui/         control panel
+src/game/       Gloop: levels, player controller, canvas renderer
 src/test/       headless solver checks
 ```
 

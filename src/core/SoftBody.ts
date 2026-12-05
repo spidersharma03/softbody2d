@@ -110,6 +110,31 @@ export class SoftBody {
    */
   growth = 1
 
+  /**
+   * Per-body overrides of the world's material settings. Left undefined, a body
+   * uses the world's value — which is how every body behaves in the sandbox. A
+   * game wants a wobbly character next to a firm crate, so each can be set here.
+   */
+  alpha: number | undefined = undefined
+  beta: number | undefined = undefined
+  /** pressure this body eases toward, instead of the world's */
+  pressureTarget: number | undefined = undefined
+  /** how fast it eases, in multiples of rest area per second */
+  pressureRate: number | undefined = undefined
+
+  /**
+   * Velocity for this body's PINNED particles. A pinned particle normally never
+   * moves; with this set it moves at exactly this velocity, inside the step, so
+   * contacts see it coming and friction carries whatever rides on it. This is
+   * how a moving platform or a door is built: pin every particle, set this.
+   * Writing positions directly would also move it, but as a teleport, which the
+   * step refuses whenever something is resting against it.
+   */
+  kinematic: { vx: number; vy: number } | null = null
+
+  /** how many particles are pinned; when it equals `n` nothing in the body can deform */
+  pinnedCount = 0
+
   /** body AABB, refreshed by updateAABB() */
   minX = 0; minY = 0; maxX = 0; maxY = 0
 
@@ -348,13 +373,24 @@ export class SoftBody {
   get currentClusterOverlap(): number { return this.clusterOverlap }
 
   setPinned(i: number, pinned: boolean): void {
+    if ((this.pinned[i] === 1) !== pinned) this.pinnedCount += pinned ? 1 : -1
     this.pinned[i] = pinned ? 1 : 0
+    // Not in a world yet: the flag is enough, the masses are written on binding.
+    if (!this.pool) return
     this.invMass[i] = pinned ? 0 : 1 / this.mass[i]
     if (pinned) {
       this.v[i * 2] = 0
       this.v[i * 2 + 1] = 0
     }
   }
+
+  /** Pin every particle: the body becomes fixed geometry (or a moving platform, with `kinematic`). */
+  pinAll(): this {
+    for (let i = 0; i < this.n; i++) this.setPinned(i, true)
+    return this
+  }
+
+  get isStatic(): boolean { return this.pinnedCount === this.n }
 
   translate(dx: number, dy: number): void {
     for (let i = 0; i < this.n; i++) {

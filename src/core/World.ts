@@ -24,6 +24,12 @@ export interface WorldParams {
   pressure: number
   restitution: number
   friction: number
+  /**
+   * Friction on steep surfaces, if it should differ. A character that jumps
+   * while pressed against a wall is held back by ordinary friction; a game sets
+   * this low so walls are slippery and floors are not. Undefined = same as `friction`.
+   */
+  wallFriction?: number
   /** velocity damping, per second */
   damping: number
   selfCollision: boolean
@@ -785,6 +791,7 @@ export class World {
   private truncate(): boolean {
     const X = this.particles.x
     const Q = this.particles.prev
+    const W = this.particles.invMass
     const total = this.particles.count
     if (this.disp.length < total * 2) this.disp = new Float64Array(total * 4)
     if (this.pscale.length < total) this.pscale = new Float64Array(total * 2)
@@ -815,6 +822,17 @@ export class World {
           const s = (scale[g] *= f)
           X[g * 2] = s === 0 ? Q[g * 2] : Q[g * 2] + disp[g * 2] * s
           X[g * 2 + 1] = s === 0 ? Q[g * 2 + 1] : Q[g * 2 + 1] + disp[g * 2 + 1] * s
+          // A driven body has no shape matching to pull it back together, so it
+          // is held back as a whole or not at all.
+          if (W[g] === 0 && disp[g * 2] * disp[g * 2] + disp[g * 2 + 1] * disp[g * 2 + 1] > 0) {
+            const b = this.bodies[k === 0 ? c.bi : c.bj]
+            for (let q = b.base, end = b.base + b.n; q < end; q++) {
+              if (W[q] !== 0 || scale[q] <= s) continue
+              scale[q] = s
+              X[q * 2] = s === 0 ? Q[q * 2] : Q[q * 2] + disp[q * 2] * s
+              X[q * 2 + 1] = s === 0 ? Q[q * 2 + 1] : Q[q * 2 + 1] + disp[q * 2 + 1] * s
+            }
+          }
         }
       }
       if (!any) return prepared
@@ -846,6 +864,9 @@ export class World {
     const A = this.poly(body, body.x)
     for (const other of this.bodies) {
       if (other === body) continue
+      // Two fixed bodies never collide, so they may touch or overlap freely —
+      // that is how level geometry is assembled out of slabs.
+      if (body.isStatic && other.isStatic) continue
       if (pairGap(A, this.poly(other, other.x), tol) < tol) return false
     }
     if (this.params.selfCollision && !body.selfTangled && !(selfGap(A) > 0)) return false
@@ -1097,9 +1118,15 @@ export class World {
 
   // ---------------------------------------------------------------------- solve
 
-  private shapeMatch(alphaSub: number): void {
-    const beta = this.params.beta
+  private shapeMatch(projections: number): void {
+    const p = this.params
     for (const b of this.bodies) {
+      if (b.isStatic) continue
+      const beta = b.beta ?? p.beta
+      // The α setting means "fraction of the way to the goal per frame". Correct
+      // it for the number of projections so changing substeps does not change feel.
+      const alpha = Math.min(0.9999, Math.max(0, b.alpha ?? p.alpha))
+      const alphaSub = 1 - Math.pow(1 - alpha, 1 / projections)
       b.goal.fill(0)
       b.goalW.fill(0)
       for (const cl of b.clusters) matchCluster(cl, b.x, b.mass, beta, b.goal, b.goalW, b.growth)
@@ -1150,11 +1177,7 @@ export class World {
     const iterations = Math.max(1, Math.floor(p.iterations))
     const h = dt / substeps
 
-    // The α slider means "fraction of the way to the goal per frame". Correct it
-    // for the number of projections so changing substeps does not change feel.
     const projections = substeps * iterations
-    const alpha = Math.min(0.9999, Math.max(0, p.alpha))
-    const alphaSub = 1 - Math.pow(1 - alpha, 1 / projections)
 
     const stats = this.stats
     stats.clamped = stats.limited = stats.hard = stats.truncated = stats.rejected = 0
@@ -1164,8 +1187,8 @@ export class World {
     this.absorbEdits()
 
     for (const b of this.bodies) {
-      const dp = p.pressure - b.pressure
-      const maxP = World.PRESSURE_RATE * dt
+      const dp = (b.pressureTarget ?? p.pressure) - b.pressure
+      const maxP = (b.pressureRate ?? World.PRESSURE_RATE) * dt
       b.pressure = Number.isFinite(dp) ? b.pressure + Math.max(-maxP, Math.min(maxP, dp)) : 1
       if (b.growth < 1) b.growth = Math.min(1, b.growth + World.GROWTH_RATE * dt)
     }
@@ -1196,8 +1219,14 @@ export class World {
           b.prev[i * 2] = b.x[i * 2]
           b.prev[i * 2 + 1] = b.x[i * 2 + 1]
           if (b.invMass[i] === 0) {
-            b.v[i * 2] = 0
-            b.v[i * 2 + 1] = 0
+            // Pinned: stays put, unless the body is being driven.
+            const k = b.pinned[i] ? b.kinematic : null
+            const kx = k && Number.isFinite(k.vx) ? k.vx : 0
+            const ky = k && Number.isFinite(k.vy) ? k.vy : 0
+            b.v[i * 2] = kx
+            b.v[i * 2 + 1] = ky
+            b.x[i * 2] += kx * h
+            b.x[i * 2 + 1] += ky * h
             continue
           }
           let vx = b.v[i * 2] * dampFactor
@@ -1215,11 +1244,12 @@ export class World {
       this.contactCount = 0
 
       for (let it = 0; it < iterations; it++) {
-        this.shapeMatch(alphaSub)
+        this.shapeMatch(projections)
         // Structural constraints come after shape matching, so a joint is not
         // immediately torn apart by each body pulling toward its own rest pose.
         this.distance.solve(this.particles, h, cflStep * World.CONSTRAINT_BUDGET)
         for (const b of this.bodies) {
+          if (b.isStatic) continue
           // Structural floor first: an edge that has been pulled to five times its
           // length is not something the area constraint can sensibly reason about.
           if (p.maxStretch > 0) {
@@ -1307,7 +1337,7 @@ export class World {
         V[g * 2 + 1] = vy
       }
 
-      solveContactVelocities(V, W, this.contactPool, this.contactCount, p.restitution, p.friction, h)
+      solveContactVelocities(V, W, this.contactPool, this.contactCount, p.restitution, p.friction, h, p.wallFriction ?? p.friction)
     }
 
     // What the step produced is the new checked state.
