@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+    <title>Hazel — the long hop home</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght,SOFT@0,9..144,600..900,100;1,9..144,600,100&family=Nunito:wght@600;700;800;900&display=swap" rel="stylesheet" />
+    <style>
+      :root {
+        --paper: #fff8ea;
+        --paper-deep: #f3e6cb;
+        --ink: #3d2f2a;
+        --soft: #7d6a5c;
+        --moss: #4f8a4a;
+        --moss-deep: #2f5e3a;
+        --carrot: #f5823a;
+        --gold: #f2b92e;
+        --blush: #ff9fb5;
+        --display: "Fraunces", "Iowan Old Style", Georgia, serif;
+        --body: "Nunito", ui-rounded, system-ui, sans-serif;
+      }
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0; height: 100%; overflow: hidden;
+        background: #cdeefd; color: var(--ink);
+        font: 700 15px/1.35 var(--body);
+        -webkit-user-select: none; user-select: none; touch-action: none;
+      }
+      #view { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+      [hidden] { display: none !important; }
+      button { font: inherit; color: inherit; cursor: pointer; }
+
+      /* ----------------------------------------------------------------- hud */
+      #hud { position: fixed; inset: 14px 16px auto 16px; display: flex; gap: 10px; align-items: center; pointer-events: none; flex-wrap: wrap; }
+      .pill {
+        display: flex; align-items: center; gap: 8px; padding: 7px 14px 7px 12px;
+        background: rgba(255, 248, 234, 0.92); border-radius: 999px;
+        box-shadow: 0 2px 0 rgba(61, 47, 42, 0.14), 0 8px 22px -12px rgba(61, 47, 42, 0.5);
+      }
+      .pill b { font-weight: 900; font-size: 17px; font-variant-numeric: tabular-nums; }
+      .pill small { color: var(--soft); font-weight: 800; font-size: 12px; }
+      #hud-name { font-family: var(--display); font-weight: 800; font-size: 17px; letter-spacing: 0.01em; }
+      .ico { width: 18px; height: 18px; flex: none; }
+      #hud-carrots.bump b { animation: bump 0.25s ease-out; }
+      @keyframes bump { 40% { transform: scale(1.35); color: var(--carrot); } }
+      #hud-carrots.ready { box-shadow: 0 0 0 2px var(--carrot), 0 8px 22px -12px rgba(61, 47, 42, 0.5); }
+      .skills { display: flex; gap: 6px; }
+      .skill {
+        padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 900; letter-spacing: 0.04em;
+        background: rgba(255, 248, 234, 0.55); color: rgba(61, 47, 42, 0.35);
+      }
+      .skill.on { background: var(--moss); color: #fff; }
+      .spacer { flex: 1; }
+
+      #tools { position: fixed; left: 16px; bottom: 14px; display: flex; gap: 8px; }
+      .ghost {
+        border: 0; padding: 7px 12px; border-radius: 999px; font-weight: 800; font-size: 12px;
+        background: rgba(255, 248, 234, 0.8); color: var(--soft);
+      }
+      .ghost:hover { background: var(--paper); color: var(--ink); }
+      kbd { margin-left: 6px; padding: 1px 5px; border-radius: 5px; background: rgba(61, 47, 42, 0.1); font: 800 10px var(--body); }
+
+      /* --------------------------------------------------------------- toast */
+      #toasts { position: fixed; right: 16px; top: 64px; display: flex; flex-direction: column; gap: 8px; align-items: flex-end; pointer-events: none; }
+      .toast {
+        display: flex; align-items: center; gap: 10px; padding: 9px 16px 9px 10px; border-radius: 14px;
+        background: var(--paper); box-shadow: 0 2px 0 rgba(61, 47, 42, 0.14), 0 14px 30px -14px rgba(61, 47, 42, 0.6);
+        animation: toast 3.6s cubic-bezier(0.2, 0.9, 0.3, 1) forwards;
+      }
+      .toast i {
+        width: 30px; height: 30px; border-radius: 50%; background: var(--moss); color: #fff; display: grid; place-items: center;
+        font: 900 16px var(--display); font-style: normal;
+      }
+      .toast.skill-toast i { background: var(--carrot); }
+      .toast small { display: block; color: var(--soft); font-size: 10px; letter-spacing: 0.14em; text-transform: uppercase; }
+      .toast span { font-weight: 900; }
+      @keyframes toast { 0% { transform: translateX(120%); opacity: 0; } 9%, 86% { transform: none; opacity: 1; } 100% { transform: translateY(-10px); opacity: 0; } }
+
+      /* ------------------------------------------------------------ overlays */
+      .sheet {
+        position: fixed; inset: 0; display: grid; place-items: center; padding: 20px; overflow: auto;
+        background: radial-gradient(120% 90% at 50% 0%, rgba(255, 248, 234, 0.9), rgba(243, 230, 203, 0.97));
+      }
+      .book { width: min(980px, 100%); }
+      h1 {
+        margin: 0; font: 900 clamp(54px, 10vw, 112px)/0.86 var(--display); letter-spacing: -0.03em; color: var(--moss-deep);
+        font-variation-settings: "SOFT" 100;
+      }
+      h1 em { display: block; font-style: italic; font-weight: 600; font-size: 0.3em; letter-spacing: 0; color: var(--carrot); margin: 10px 0 0 6px; }
+      .lede { max-width: 54ch; color: var(--soft); margin: 14px 0 26px 6px; font-size: 16px; }
+      .trail { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; position: relative; }
+      .trail::before {
+        content: ""; position: absolute; left: 6%; right: 6%; top: 46px; border-top: 3px dashed rgba(79, 138, 74, 0.35);
+      }
+      .place {
+        position: relative; border: 0; text-align: left; padding: 16px 16px 14px; border-radius: 22px; background: var(--paper);
+        box-shadow: 0 3px 0 rgba(61, 47, 42, 0.14), 0 22px 40px -26px rgba(61, 47, 42, 0.7);
+        transition: transform 0.18s cubic-bezier(0.2, 0.9, 0.3, 1.4);
+        animation: rise 0.6s cubic-bezier(0.2, 0.9, 0.3, 1.2) backwards; animation-delay: calc(var(--i) * 70ms);
+      }
+      @keyframes rise { from { transform: translateY(26px); opacity: 0; } }
+      .place:not(.locked):hover { transform: translateY(-5px) rotate(-0.6deg); }
+      .place .sky { height: 62px; border-radius: 14px; margin-bottom: 12px; position: relative; overflow: hidden; }
+      .place .sky::after { content: ""; position: absolute; left: -10%; right: -10%; bottom: -34px; height: 60px; border-radius: 50%; background: var(--hill); }
+      .place .sky::before { content: ""; position: absolute; width: 22px; height: 22px; border-radius: 50%; background: var(--sun); top: 10px; right: 18px; box-shadow: 0 0 0 8px rgba(255, 255, 255, 0.25); }
+      .m0 .sky { background: linear-gradient(#8fd3f4, #fff1d6); --hill: #86c98c; --sun: #fff6c9; }
+      .m1 .sky { background: linear-gradient(#5fb6ee, #e6f7ff); --hill: #5aa9d8; --sun: #fff; }
+      .m2 .sky { background: linear-gradient(#3b3a78, #f4a57a); --hill: #3f5a6a; --sun: #ffd9a0; }
+      .m3 .sky { background: linear-gradient(#f7a35c, #fff0c4); --hill: #b9c26a; --sun: #fff4d0; }
+      .place .n { font-size: 11px; letter-spacing: 0.16em; text-transform: uppercase; color: var(--soft); }
+      .place h3 { margin: 2px 0 6px; font: 800 21px/1.05 var(--display); color: var(--moss-deep); }
+      .place p { margin: 0 0 10px; font-size: 12.5px; color: var(--soft); min-height: 3.9em; font-weight: 700; }
+      .place .tally { display: flex; gap: 12px; font-size: 13px; font-weight: 900; align-items: center; }
+      .place .tally span { display: flex; align-items: center; gap: 5px; }
+      .place.locked { background: rgba(255, 248, 234, 0.5); box-shadow: none; cursor: default; }
+      .place.locked .sky { filter: grayscale(1) opacity(0.4); }
+      .place.locked h3, .place.locked p { color: rgba(61, 47, 42, 0.4); }
+      .place.next::after {
+        content: "hop in"; position: absolute; top: -10px; right: 14px; padding: 3px 10px; border-radius: 999px;
+        background: var(--carrot); color: #fff; font-size: 11px; font-weight: 900; letter-spacing: 0.08em; text-transform: uppercase;
+      }
+      .place .done { color: var(--moss); }
+
+      .journal { margin-top: 26px; display: grid; grid-template-columns: 220px 1fr; gap: 22px; align-items: start; }
+      .journal h2 { margin: 0; font: 800 26px/1 var(--display); color: var(--moss-deep); }
+      .journal .sub { color: var(--soft); font-size: 13px; margin-top: 6px; }
+      .stamps { display: flex; flex-wrap: wrap; gap: 7px; }
+      .stamp { padding: 6px 12px; border-radius: 999px; font-size: 12.5px; font-weight: 800; border: 2px dashed rgba(61, 47, 42, 0.18); color: rgba(61, 47, 42, 0.32); }
+      .stamp.on { border: 2px solid var(--moss); background: rgba(79, 138, 74, 0.1); color: var(--moss-deep); }
+      .keys { margin-top: 22px; color: var(--soft); font-size: 12.5px; display: flex; gap: 16px; flex-wrap: wrap; }
+      .keys kbd { margin: 0 4px 0 0; font-size: 11px; padding: 2px 6px; }
+
+      .card { width: min(520px, 100%); padding: 30px 32px; border-radius: 28px; background: var(--paper); text-align: center;
+        box-shadow: 0 4px 0 rgba(61, 47, 42, 0.14), 0 40px 70px -40px rgba(61, 47, 42, 0.8); animation: rise 0.5s cubic-bezier(0.2, 0.9, 0.3, 1.3); }
+      .card h2 { margin: 0; font: 900 44px/1 var(--display); color: var(--moss-deep); }
+      .card .sub { color: var(--soft); margin: 8px 0 18px; }
+      .card .tally { display: flex; justify-content: center; gap: 22px; font-size: 20px; font-weight: 900; margin-bottom: 18px; }
+      .card .tally span { display: flex; align-items: center; gap: 7px; }
+      .gift { margin: 0 0 20px; padding: 14px 16px; border-radius: 18px; background: rgba(245, 130, 58, 0.12); border: 2px dashed var(--carrot); }
+      .gift small { display: block; font-size: 11px; letter-spacing: 0.16em; text-transform: uppercase; color: var(--carrot); }
+      .gift b { font: 800 24px var(--display); color: var(--ink); }
+      .gift p { margin: 4px 0 0; color: var(--soft); font-size: 13.5px; }
+      .go { border: 0; padding: 12px 26px; border-radius: 999px; background: var(--moss); color: #fff; font-weight: 900; font-size: 16px;
+        box-shadow: 0 4px 0 var(--moss-deep); }
+      .go:active { transform: translateY(3px); box-shadow: 0 1px 0 var(--moss-deep); }
+      .go.alt { background: transparent; color: var(--soft); box-shadow: none; }
+
+      /* --------------------------------------------------------------- touch */
+      #touch { position: fixed; inset: auto 0 0 0; display: none; justify-content: space-between; padding: 0 18px 22px; pointer-events: none; }
+      #touch div { display: flex; gap: 12px; pointer-events: auto; }
+      #touch button { width: 64px; height: 64px; border-radius: 50%; border: 0; background: rgba(255, 248, 234, 0.78); font-weight: 900; font-size: 22px; color: var(--ink); }
+      #touch button.held { background: var(--carrot); color: #fff; }
+      @media (pointer: coarse) { #touch { display: flex; } #tools { bottom: 100px; } kbd { display: none; } }
+      @media (max-width: 760px) { .trail { grid-template-columns: repeat(2, 1fr); } .trail::before { display: none; } .journal { grid-template-columns: 1fr; } }
+    </style>
+  </head>
+  <body>
+    <canvas id="view"></canvas>
+
+    <div id="hud" hidden>
+      <div class="pill"><span id="hud-name"></span></div>
+      <div class="pill" id="hud-carrots">
+        <svg class="ico" viewBox="0 0 20 20"><path d="M11 8c3 1 4 3 2 5L5 19c-2 1-4-1-3-3z" fill="#f5823a"/><path d="M12 8l2-6M13 8l5-3M12 7l-3-5" stroke="#4f8a4a" stroke-width="2" stroke-linecap="round" fill="none"/></svg>
+        <b id="hud-count">0</b><small id="hud-need"></small>
+      </div>
+      <div class="pill">
+        <svg class="ico" viewBox="0 0 20 20"><path d="M11 8c3 1 4 3 2 5L5 19c-2 1-4-1-3-3z" fill="#f2b92e"/><path d="M12 8l2-6M13 8l5-3M12 7l-3-5" stroke="#9fc84a" stroke-width="2" stroke-linecap="round" fill="none"/></svg>
+        <b id="hud-gold">0</b><small id="hud-gold-of"></small>
+      </div>
+      <div class="skills">
+        <span class="skill" id="sk-glide">GLIDE</span><span class="skill" id="sk-thump">THUMP</span><span class="skill" id="sk-superHop">SUPER HOP</span>
+      </div>
+    </div>
+    <div id="toasts"></div>
+    <div id="tools" hidden>
+      <button class="ghost" id="btn-menu">map<kbd>Esc</kbd></button>
+      <button class="ghost" id="btn-back">back to signpost<kbd>R</kbd></button>
+      <button class="ghost" id="btn-mute">sound on</button>
+      <button class="ghost" id="btn-music">music on</button>
+    </div>
+
+    <div class="sheet" id="menu">
+      <div class="book">
+        <h1>Hazel<em>the long hop home</em></h1>
+        <p class="lede">A soft bunny, four stretches of country, and a burrow at the end of each that wants carrots. Everything out there is made of jelly — the trees, the bridges, the river, Hazel.</p>
+        <div class="trail" id="trail"></div>
+        <div class="journal">
+          <div><h2>Field notes</h2><div class="sub" id="notes-count"></div></div>
+          <div class="stamps" id="stamps"></div>
+        </div>
+        <div class="keys">
+          <span><kbd>←</kbd><kbd>→</kbd>hop</span><span><kbd>Shift</kbd>run</span><span><kbd>Space</kbd>jump</span><span><kbd>↓</kbd>crouch</span><span><kbd>R</kbd>back to the last signpost</span><span><kbd>M</kbd><kbd>N</kbd>sound, music</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="sheet" id="done" hidden>
+      <div class="card">
+        <h2 id="done-title"></h2>
+        <div class="sub" id="done-sub"></div>
+        <div class="tally">
+          <span><svg class="ico" viewBox="0 0 20 20"><path d="M11 8c3 1 4 3 2 5L5 19c-2 1-4-1-3-3z" fill="#f5823a"/><path d="M12 8l2-6M13 8l5-3M12 7l-3-5" stroke="#4f8a4a" stroke-width="2" stroke-linecap="round" fill="none"/></svg><b id="done-carrots"></b></span>
+          <span><svg class="ico" viewBox="0 0 20 20"><path d="M11 8c3 1 4 3 2 5L5 19c-2 1-4-1-3-3z" fill="#f2b92e"/><path d="M12 8l2-6M13 8l5-3M12 7l-3-5" stroke="#9fc84a" stroke-width="2" stroke-linecap="round" fill="none"/></svg><b id="done-gold"></b></span>
+        </div>
+        <div class="gift" id="gift"><small>Hazel learned</small><b id="gift-name"></b><p id="gift-how"></p></div>
+        <button class="go" id="btn-next">Onward</button>
+        <button class="go alt" id="btn-map">Back to the map</button>
+      </div>
+    </div>
+
+    <div id="touch">
+      <div><button data-k="left">◀</button><button data-k="right">▶</button><button data-k="run">»</button></div>
+      <div><button data-k="down">▼</button><button data-k="jump">▲</button></div>
+    </div>
+
+    <script type="module" src="/src/bunny/main.ts"></script>
+  </body>
+</html>

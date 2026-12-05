@@ -132,6 +132,25 @@ export class SoftBody {
    */
   kinematic: { vx: number; vy: number } | null = null
 
+  /** Multiplier on the world's gravity for this body: 1 falls, 0 floats, negative rises (a balloon). */
+  gravityScale = 1
+
+  /**
+   * Collision filter. Two bodies collide only if their layers share a bit, and
+   * never if they carry the same non-zero group. A group is for the parts of one
+   * jointed thing (a creature's limbs, the planks of a bridge), which are held
+   * together by joints and are allowed to overlap; a layer is for things that
+   * live in different planes, like a tree trunk the player walks in front of.
+   * The overlap guarantee is made per colliding pair, so it does not cover
+   * pairs that are filtered out here.
+   */
+  layer = 1
+  group = 0
+
+  collidesWith(other: SoftBody): boolean {
+    return (this.layer & other.layer) !== 0 && !(this.group !== 0 && this.group === other.group)
+  }
+
   /** how many particles are pinned; when it equals `n` nothing in the body can deform */
   pinnedCount = 0
 

@@ -1,11 +1,11 @@
-import { Draw } from './Draw'
+import { Draw, STYLES } from './Draw'
 import { Level, type GameEvent } from './Level'
-import { LEVELS } from './levels'
+import { CHAPTERS, LEVELS } from './levels'
 import { Sound } from './Sound'
 
 // ----------------------------------------------------------------------- save
 
-interface Save { stars: number[]; best: (number | null)[]; deaths: number }
+interface Save { stars: number[]; best: (number | null)[]; deaths: number; style: number; music: boolean }
 const KEY = 'gloop-save-v1'
 
 function loadSave(): Save {
@@ -16,10 +16,12 @@ function loadSave(): Save {
         stars: LEVELS.map((_, i) => raw.stars[i] ?? -1),
         best: LEVELS.map((_, i) => raw.best?.[i] ?? null),
         deaths: raw.deaths ?? 0,
+        style: raw.style ?? 0,
+        music: raw.music ?? true,
       }
     }
   } catch { /* a broken save is the same as no save */ }
-  return { stars: LEVELS.map(() => -1), best: LEVELS.map(() => null), deaths: 0 }
+  return { stars: LEVELS.map(() => -1), best: LEVELS.map(() => null), deaths: 0, style: 0, music: true }
 }
 const save = loadSave()
 const persist = () => { try { localStorage.setItem(KEY, JSON.stringify(save)) } catch { /* private mode */ } }
@@ -37,6 +39,10 @@ const hudStars = $('hud-stars'), hudDeaths = $('hud-deaths'), hint = $('hint')
 const menu = $('menu'), grid = $('grid'), total = $('total')
 const win = $('win'), winTitle = $('win-title'), winStars = $('win-stars'), winTime = $('win-time'), winBest = $('win-best')
 const banner = $('banner')
+const wardrobe = $('wardrobe')
+const totalStars = () => save.stars.reduce((a, s) => a + Math.max(0, s), 0)
+sound.music = save.music
+draw.style = STYLES[save.style] && totalStars() >= STYLES[save.style].stars ? STYLES[save.style] : STYLES[0]
 
 const fmt = (t: number) => `${Math.floor(t / 60)}:${(t % 60).toFixed(1).padStart(4, '0')}`
 const starRow = (n: number, of = 3) => Array.from({ length: of }, (_, i) => `<i class="${i < n ? 'on' : ''}">★</i>`).join('')
@@ -60,6 +66,7 @@ function start(i: number, fresh = true): void {
   if (fresh) deathsHere = 0
   mode = 'play'
   jumpQueued = false
+  sound.setSong(LEVELS[i].chapter ?? 0)
   menu.hidden = true
   win.hidden = true
   banner.hidden = true
@@ -78,23 +85,55 @@ function showMenu(): void {
   menu.hidden = false
   const next = Math.max(0, save.stars.findIndex(s => s < 0))
   grid.innerHTML = ''
-  LEVELS.forEach((spec, i) => {
-    const open = unlocked(i)
-    const card = document.createElement('button')
-    card.className = `card${open ? '' : ' locked'}${i === next && open ? ' next' : ''}`
-    card.style.setProperty('--i', String(i))
-    card.disabled = !open
-    const best = save.best[i]
-    card.innerHTML =
-      `<span class="num">${String(i + 1).padStart(2, '0')}</span>` +
-      `<span class="name">${open ? spec.name : '???'}</span>` +
-      `<span class="stars">${starRow(Math.max(0, save.stars[i]))}</span>` +
-      `<span class="best">${best !== null ? fmt(best) : open ? 'not cleared' : 'locked'}</span>`
-    card.addEventListener('click', () => { sound.click(); start(i) })
-    grid.appendChild(card)
+  let n = 0
+  CHAPTERS.forEach((chapter, c) => {
+    const first = n
+    const open = unlocked(first)
+    const head = document.createElement('div')
+    head.className = `chapter${open ? '' : ' locked'}`
+    const got = chapter.levels.reduce((a, _, k) => a + Math.max(0, save.stars[first + k]), 0)
+    head.innerHTML =
+      `<span class="chap-num">Chapter ${c + 1}</span><h3>${chapter.name}</h3>` +
+      `<span class="chap-blurb">${open ? chapter.blurb : 'Finish the chapter before to open this one'}</span>` +
+      `<span class="chap-stars"><b>${got}</b> / ${chapter.levels.length * 3} ★</span>`
+    grid.appendChild(head)
+    const row = document.createElement('div')
+    row.className = 'cards'
+    chapter.levels.forEach(spec => {
+      const i = n++
+      const isOpen = unlocked(i)
+      const card = document.createElement('button')
+      card.className = `card c${c}${isOpen ? '' : ' locked'}${i === next && isOpen ? ' next' : ''}`
+      card.style.setProperty('--i', String(i % 10))
+      card.disabled = !isOpen
+      const best = save.best[i]
+      card.innerHTML =
+        `<span class="num">${String(i + 1).padStart(2, '0')}</span>` +
+        `<span class="name">${isOpen ? spec.name : '???'}</span>` +
+        `<span class="stars">${starRow(Math.max(0, save.stars[i]))}</span>` +
+        `<span class="best">${best !== null ? fmt(best) : isOpen ? 'not cleared' : 'locked'}</span>`
+      card.addEventListener('click', () => { sound.click(); start(i) })
+      row.appendChild(card)
+    })
+    grid.appendChild(row)
   })
-  const got = save.stars.reduce((a, s) => a + Math.max(0, s), 0)
+  const got = totalStars()
   total.innerHTML = `<b>${got}</b> / ${LEVELS.length * 3} stars`
+
+  // the wardrobe: looks that open up as the stars come in
+  wardrobe.innerHTML = ''
+  STYLES.forEach((st, k) => {
+    const has = got >= st.stars
+    const el = document.createElement('button')
+    el.className = `look${has ? '' : ' locked'}${draw.style === st ? ' on' : ''}`
+    el.style.setProperty('--c', st.color)
+    el.disabled = !has
+    el.title = has ? st.name : `${st.name} — ${st.stars} stars`
+    el.innerHTML = `<i></i><span>${has ? st.name : st.stars + ' ★'}</span>`
+    el.addEventListener('click', () => { sound.click(); draw.style = st; save.style = k; persist(); showMenu() })
+    wardrobe.appendChild(el)
+  })
+  sound.setSong(LEVELS[next].chapter ?? 0)
 }
 
 function finish(): void {
@@ -103,11 +142,16 @@ function finish(): void {
   const prevBest = save.best[index]
   const newBest = prevBest === null || t < prevBest
   if (newBest) save.best[index] = t
+  const oldStars = save.stars[index]
   save.stars[index] = Math.max(save.stars[index], level.starsGot)
   persist()
 
   const last = index === LEVELS.length - 1
-  winTitle.textContent = last ? 'Home at last!' : ['Wobbled it!', 'Smooth!', 'Jiggly good!', 'Gloop gloop!'][index % 4]
+  const chapterDone = LEVELS[index + 1] !== undefined && LEVELS[index + 1].chapter !== LEVELS[index].chapter
+  const before = totalStars() - Math.max(0, save.stars[index]) + Math.max(0, oldStars)
+  const unlockedLook = STYLES.find(st => st.stars > before && st.stars <= totalStars())
+  winTitle.textContent = last ? 'Home at last!' : chapterDone ? 'Chapter clear!' : ['Wobbled it!', 'Smooth!', 'Jiggly good!', 'Gloop gloop!'][index % 4]
+  $('win-unlock').textContent = unlockedLook ? `New look unlocked: ${unlockedLook.name}!` : ''
   winStars.innerHTML = starRow(level.starsGot)
   winTime.textContent = fmt(t)
   winBest.textContent = newBest ? (prevBest === null ? 'first clear' : 'new best!') : `best ${fmt(prevBest!)}`
@@ -130,7 +174,9 @@ window.addEventListener('keydown', e => {
   keys.add(e.code)
   if (JUMP.has(e.code)) { jumpQueued = true; e.preventDefault() }
   if (e.code.startsWith('Arrow')) e.preventDefault()
+  sound.wake()
   if (e.code === 'KeyM') { sound.muted = !sound.muted; $('btn-mute').textContent = sound.muted ? 'sound off' : 'sound on' }
+  if (e.code === 'KeyN') toggleMusic()
   if (mode === 'menu') {
     if (e.code === 'Enter') start(Math.max(0, save.stars.findIndex(s => s < 0)))
     return
@@ -155,6 +201,15 @@ for (const [id, key] of [['t-left', 'left'], ['t-right', 'right'], ['t-jump', 'j
   el.addEventListener('pointerleave', set(false))
 }
 
+function toggleMusic(): void {
+  sound.music = !sound.music
+  save.music = sound.music
+  persist()
+  $('btn-music').textContent = sound.music ? 'music on' : 'music off'
+}
+$('btn-music').textContent = sound.music ? 'music on' : 'music off'
+$('btn-music').addEventListener('click', toggleMusic)
+window.addEventListener('pointerdown', () => sound.wake())
 $('btn-retry').addEventListener('click', () => start(index, false))
 $('btn-menu').addEventListener('click', () => showMenu())
 $('btn-mute').addEventListener('click', () => { sound.muted = !sound.muted; $('btn-mute').textContent = sound.muted ? 'sound off' : 'sound on' })
@@ -172,12 +227,19 @@ function react(events: GameEvent[]): void {
     if (e === 'jump') sound.jump()
     else if (e === 'land') { sound.land(); draw.dust(com.x, level.player.body.minY, 1); draw.thump(0.12) }
     else if (e === 'button') sound.button()
+    else if (e === 'bounce') { sound.bounce(); draw.dust(com.x, level.player.body.minY, 1.4) }
+    else if (e === 'pop') sound.pop()
+    else if (e === 'smash') sound.smash()
+    else if (e === 'snip') sound.snip()
+    else if (e === 'splash') sound.splash()
+    else if (e === 'unlock') sound.unlock()
+    else if (e === 'sizzle') sound.sizzle()
     else if (e === 'star') {
       sound.star()
       draw.burst(com.x, com.y + 0.3, 14, ['#ffc93c', '#fff3c4', '#ffb000'], 5, 9)
     } else if (e === 'die') {
       sound.die()
-      draw.burst(com.x, com.y, 34, ['#8fdc4a', '#b9f07a', '#5fae2b'], 8, 18, 0.16)
+      draw.burst(com.x, com.y, 34, [draw.style.color, '#ffffff', draw.style.color], 8, 18, 0.16)
       draw.thump(0.5)
       mode = 'dead'
       deadFor = 0

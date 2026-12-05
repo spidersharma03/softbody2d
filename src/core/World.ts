@@ -7,6 +7,7 @@ import type { Shape } from '../geom/shapes'
 import { polygonArea, solveArea } from './AreaConstraint'
 import { solveStretchLimits } from './StretchLimit'
 import { DistanceKind, DistanceSet, type DistanceOptions } from './constraints/DistanceSet'
+import { PulleySet } from './constraints/PulleySet'
 import { ParticlePool } from './ParticlePool'
 import { matchCluster } from './ShapeMatcher'
 import type { SoftBody } from './SoftBody'
@@ -143,6 +144,7 @@ export class World {
   readonly particles = new ParticlePool()
   /** distance constraints; they may span two bodies, which is what makes joints work */
   readonly distance = new DistanceSet()
+  readonly pulleys = new PulleySet()
   bounds: Bounds = { minX: -10, maxX: 10, minY: 0, maxY: 14 }
 
   params: WorldParams = {
@@ -212,6 +214,10 @@ export class World {
   private parent = new Int32Array(0)
   private groupMin = new Float64Array(0)
   private bodyScale = new Float64Array(0)
+  private sweepLo = new Float64Array(0)
+  private sweepHi = new Float64Array(0)
+  private sweepOrder = new Int32Array(0)
+  private sweepPairs = new Float64Array(64)
   private pscale = new Float64Array(0)
 
   // --- contact pool: contacts are recycled every substep, never reallocated ---
@@ -243,6 +249,7 @@ export class World {
     if (i < 0) return
     this.bodies.splice(i, 1)
     this.distance.removeForBody(body.id)
+    this.pulleys.removeForBody(body.id)
     if (this.grab?.body === body) this.grab = null
     this.rebuildParticles()
     this.topologyDirty = true
@@ -252,6 +259,7 @@ export class World {
   clear(): void {
     this.bodies.length = 0
     this.distance.clear()
+    this.pulleys.clear()
     this.particles.clear()
     this.topologyDirty = true
     this.grab = null
@@ -286,10 +294,12 @@ export class World {
       b.writeMassToPool()
     })
     const byId = new Map(this.bodies.map(b => [b.id, b]))
-    this.distance.rebind((bodyId, local) => {
+    const resolve = (bodyId: number, local: number) => {
       const b = byId.get(bodyId)
       return b ? b.particle(local) : -1
-    })
+    }
+    this.distance.rebind(resolve)
+    this.pulleys.rebind(resolve)
   }
 
   // ------------------------------------------------------------------ constraints
@@ -309,6 +319,32 @@ export class World {
       a.id, la, ga, b.id, lb, gb,
       rest, opts.compliance ?? 0, opts.kind ?? DistanceKind.Equality,
     )
+  }
+
+  /** Change the length a distance constraint holds — a muscle, a winch. */
+  setDistanceRest(index: number, rest: number): void {
+    this.distance.setRest(index, rest)
+  }
+
+  /** Drop one distance constraint — a rope being cut. */
+  removeDistance(index: number): void {
+    this.distance.remove(index)
+  }
+
+  /**
+   * A rope from particle A over two fixed wheels, at (px, py) and (qx, qy), down
+   * to particle B. `length` is the rope on the two hanging sides only; it
+   * defaults to what is there now, so the rope starts exactly taut.
+   */
+  addPulley(
+    a: SoftBody, la: number, b: SoftBody, lb: number,
+    px: number, py: number, qx: number, qy: number, length?: number,
+  ): number {
+    const ga = a.particle(la), gb = b.particle(lb)
+    const x = this.particles.x
+    const len = length ??
+      Math.hypot(x[ga * 2] - px, x[ga * 2 + 1] - py) + Math.hypot(x[gb * 2] - qx, x[gb * 2 + 1] - qy)
+    return this.pulleys.add(a.id, la, ga, b.id, lb, gb, px, py, qx, qy, len)
   }
 
   /** Weld two particles together — a distance constraint with zero rest length. */
@@ -402,11 +438,8 @@ export class World {
    * interior particle cannot be squeezed out into a neighbour either.
    */
   private findContacts(from: Float64Array, mid: Float64Array, margin: number): void {
-    const W = this.particles.invMass
-    const V = this.particles.v
     const nb = this.bodies.length
     const selfOn = this.params.selfCollision
-    const floorSep = this.params.minSeparation
     const bodyBox = this.bodyBox
     const edgeBox = this.edgeBox
     const edgeBoxSelf = this.edgeBoxSelf
@@ -469,111 +502,177 @@ export class World {
       }
     }
 
+    // Sweep along x instead of trying every body against every other. A pair can
+    // only matter if the x-extents of the two motions, each grown by its budget
+    // and half the margin, overlap — which is exactly the x half of the box test
+    // in `pairContacts`, so nothing that test would let through is skipped here.
+    if (this.sweepLo.length < nb) {
+      this.sweepLo = new Float64Array(nb * 2)
+      this.sweepHi = new Float64Array(nb * 2)
+      this.sweepOrder = new Int32Array(nb * 2)
+    }
+    const lo = this.sweepLo, hi = this.sweepHi, order = this.sweepOrder
     for (let bi = 0; bi < nb; bi++) {
+      // (a hair extra, so rounding here can never be stricter than the test it stands in for)
+      const grow = this.bodyR[bi] + margin * 0.5 + 1e-9
+      lo[bi] = bodyBox[bi * 4] - grow
+      hi[bi] = bodyBox[bi * 4 + 2] + grow
+      order[bi] = bi
+    }
+    // insertion sort: the order barely changes from one substep to the next
+    for (let i = 1; i < nb; i++) {
+      const b = order[i], key = lo[b]
+      let j = i - 1
+      while (j >= 0 && lo[order[j]] > key) { order[j + 1] = order[j]; j-- }
+      order[j + 1] = b
+    }
+    // Collect the pairs, then visit them in the order the plain double loop
+    // would: body by body, partner by partner. The contact list is solved in
+    // sequence, so its order is part of the result, and it should not depend on
+    // where things happen to be along x.
+    let count = 0
+    let pairs = this.sweepPairs
+    const push = (key: number) => {
+      if (count === pairs.length) {
+        const grown = new Float64Array(Math.max(64, pairs.length * 2))
+        grown.set(pairs)
+        pairs = this.sweepPairs = grown
+      }
+      pairs[count++] = key
+    }
+    for (let i = 0; i < nb; i++) {
+      const bi = order[i]
       const A = this.bodies[bi]
-      const padV = this.bodyR[bi] + margin
-
-      for (let bj = 0; bj < nb; bj++) {
-        const same = bi === bj
+      // (a fixed body cannot fold into itself: nothing in it moves)
+      if (selfOn && !A.selfTangled && !A.isStatic) push(bi * nb + bi)
+      const reach = hi[bi]
+      for (let j = i + 1; j < nb; j++) {
+        const bj = order[j]
+        if (lo[bj] > reach) break
         const B = this.bodies[bj]
-        if (same && (!selfOn || A.selfTangled)) continue
-
-        // No pair can start further apart than the two budgets and the margin.
-        const reach = same
-          ? 2 * (this.bodyFarRel[bi] + this.bodyR[bi]) + margin
-          : this.bodyFar[bi] + this.bodyFar[bj] + padV + this.bodyR[bj]
-        const boxes = same ? edgeBoxSelf : edgeBox
-        const driftX = same ? this.bodyDrift[bi * 2] : 0
-        const driftY = same ? this.bodyDrift[bi * 2 + 1] : 0
-
-        let picked = 0
-        if (same) {
-          for (let e = this.edgeStart[bj], e1 = this.edgeStart[bj + 1]; e < e1; e++) this.edgePick[picked++] = e
-        } else {
-          // Only B's edges that reach A's box can pair with any of A's particles.
-          const ax0 = bodyBox[bi * 4] - padV, ay0 = bodyBox[bi * 4 + 1] - padV
-          const ax1 = bodyBox[bi * 4 + 2] + padV, ay1 = bodyBox[bi * 4 + 3] + padV
-          const rB = this.bodyR[bj]
-          if (bodyBox[bj * 4] - rB > ax1 || bodyBox[bj * 4 + 2] + rB < ax0 ||
-              bodyBox[bj * 4 + 1] - rB > ay1 || bodyBox[bj * 4 + 3] + rB < ay0) continue
-          for (let e = this.edgeStart[bj], e1 = this.edgeStart[bj + 1]; e < e1; e++) {
-            if (edgeBox[e * 4] > ax1 || edgeBox[e * 4 + 2] < ax0 ||
-                edgeBox[e * 4 + 1] > ay1 || edgeBox[e * 4 + 3] < ay0) continue
-            this.edgePick[picked++] = e
-          }
-        }
-        if (picked === 0) continue
-
-        for (let i = 0; i < A.n; i++) {
-          const gp = A.base + i
-          const px = from[gp * 2], py = from[gp * 2 + 1]
-          const qx = mid[gp * 2] - driftX, qy = mid[gp * 2 + 1] - driftY
-          // the box this particle's path lies in
-          const lox = (px < qx ? px : qx) - padV, hix = (px > qx ? px : qx) + padV
-          const loy = (py < qy ? py : qy) - padV, hiy = (py > qy ? py : qy) + padV
-          const wp = W[gp]
-
-          for (let q = 0; q < picked; q++) {
-            const e = this.edgePick[q]
-            if (hix < boxes[e * 4] || lox > boxes[e * 4 + 2] ||
-                hiy < boxes[e * 4 + 1] || loy > boxes[e * 4 + 3]) continue
-            const ga = this.edgeA[e], gb = this.edgeB[e]
-            if (same && (gp === ga || gp === gb)) continue
-            // Nothing in this pair can move: there is nothing to solve or to check.
-            if (wp === 0 && W[ga] === 0 && W[gb] === 0) continue
-
-            const d0 = pointSegment(px, py, from[ga * 2], from[ga * 2 + 1], from[gb * 2], from[gb * 2 + 1])
-            if (!(d0 <= reach)) continue
-            const t0 = seg.t
-
-            let m = margin
-            if (same) {
-              // Parts of one outline can sit closer at rest than the margin (a
-              // notch, a thin limb). Never ask a body to hold itself further
-              // apart than half of what it was built with.
-              const la = ga - B.base, lb = gb - B.base
-              const r = pointSegment(
-                A.rest[i * 2], A.rest[i * 2 + 1],
-                B.rest[la * 2], B.rest[la * 2 + 1], B.rest[lb * 2], B.rest[lb * 2 + 1],
-              )
-              if (r * 0.5 < m) m = r * 0.5
-              // restore the scratch values for the pair itself
-              pointSegment(px, py, from[ga * 2], from[ga * 2 + 1], from[gb * 2], from[gb * 2 + 1])
-            }
-
-            const c = this.nextContact()
-            c.bi = bi; c.pi = i; c.bj = bj
-            c.ea = ga - B.base; c.eb = gb - B.base
-            c.gp = gp; c.ga = ga; c.gb = gb
-            c.t = t0
-            c.d0 = d0
-            // Above the floor a pair may close down to it. Already below it (a
-            // squeeze the solver could not resolve), it may not close at all —
-            // the sliver of slack only keeps rounding from reading as approach.
-            c.floor = d0 >= floorSep ? floorSep : d0 * 0.999999
-            c.margin = m
-            c.side = t0 > 0 && t0 < 1 ? (seg.cross > 0 ? 1 : seg.cross < 0 ? -1 : 0) : 0
-
-            if (d0 > 1e-12) {
-              c.n0x = (px - seg.qx) / d0
-              c.n0y = (py - seg.qy) / d0
-            } else {
-              const ex = from[gb * 2] - from[ga * 2], ey = from[gb * 2 + 1] - from[ga * 2 + 1]
-              const len = Math.hypot(ex, ey) || 1
-              c.n0x = ey / len
-              c.n0y = -ex / len
-            }
-            c.nx = c.n0x
-            c.ny = c.n0y
-
-            const u = 1 - t0
-            c.preVn =
-              (V[gp * 2] - V[ga * 2] * u - V[gb * 2] * t0) * c.n0x +
-              (V[gp * 2 + 1] - V[ga * 2 + 1] * u - V[gb * 2 + 1] * t0) * c.n0y
-          }
-        }
+        // two fixed bodies have nothing to solve; filtered pairs are not pairs at all
+        if (A.isStatic && B.isStatic) continue
+        if (!A.collidesWith(B)) continue
+        push(bi * nb + bj)
+        push(bj * nb + bi)
       }
     }
+    const sorted = pairs.subarray(0, count).sort()
+    for (let k = 0; k < count; k++) {
+      const key = sorted[k]
+      const bi = Math.floor(key / nb)
+      this.pairContacts(bi, key - bi * nb, from, mid, margin)
+    }
+  }
+
+  /** Contacts between the particles of body `bi` and the outline edges of body `bj`. */
+  private pairContacts(bi: number, bj: number, from: Float64Array, mid: Float64Array, margin: number): void {
+    const W = this.particles.invMass
+    const V = this.particles.v
+    const floorSep = this.params.minSeparation
+    const bodyBox = this.bodyBox
+    const edgeBox = this.edgeBox
+    const edgeBoxSelf = this.edgeBoxSelf
+    const A = this.bodies[bi]
+    const padV = this.bodyR[bi] + margin
+    const same = bi === bj
+    const B = this.bodies[bj]
+
+    // No pair can start further apart than the two budgets and the margin.
+    const reach = same
+      ? 2 * (this.bodyFarRel[bi] + this.bodyR[bi]) + margin
+      : this.bodyFar[bi] + this.bodyFar[bj] + padV + this.bodyR[bj]
+    const boxes = same ? edgeBoxSelf : edgeBox
+    const driftX = same ? this.bodyDrift[bi * 2] : 0
+    const driftY = same ? this.bodyDrift[bi * 2 + 1] : 0
+
+    let picked = 0
+    if (same) {
+      for (let e = this.edgeStart[bj], e1 = this.edgeStart[bj + 1]; e < e1; e++) this.edgePick[picked++] = e
+    } else {
+      // Only B's edges that reach A's box can pair with any of A's particles.
+      const ax0 = bodyBox[bi * 4] - padV, ay0 = bodyBox[bi * 4 + 1] - padV
+      const ax1 = bodyBox[bi * 4 + 2] + padV, ay1 = bodyBox[bi * 4 + 3] + padV
+      const rB = this.bodyR[bj]
+      if (bodyBox[bj * 4] - rB > ax1 || bodyBox[bj * 4 + 2] + rB < ax0 ||
+          bodyBox[bj * 4 + 1] - rB > ay1 || bodyBox[bj * 4 + 3] + rB < ay0) return
+      for (let e = this.edgeStart[bj], e1 = this.edgeStart[bj + 1]; e < e1; e++) {
+        if (edgeBox[e * 4] > ax1 || edgeBox[e * 4 + 2] < ax0 ||
+            edgeBox[e * 4 + 1] > ay1 || edgeBox[e * 4 + 3] < ay0) continue
+        this.edgePick[picked++] = e
+      }
+    }
+    if (picked === 0) return
+
+    for (let i = 0; i < A.n; i++) {
+      const gp = A.base + i
+      const px = from[gp * 2], py = from[gp * 2 + 1]
+      const qx = mid[gp * 2] - driftX, qy = mid[gp * 2 + 1] - driftY
+      // the box this particle's path lies in
+      const lox = (px < qx ? px : qx) - padV, hix = (px > qx ? px : qx) + padV
+      const loy = (py < qy ? py : qy) - padV, hiy = (py > qy ? py : qy) + padV
+      const wp = W[gp]
+
+      for (let q = 0; q < picked; q++) {
+        const e = this.edgePick[q]
+        if (hix < boxes[e * 4] || lox > boxes[e * 4 + 2] ||
+            hiy < boxes[e * 4 + 1] || loy > boxes[e * 4 + 3]) continue
+        const ga = this.edgeA[e], gb = this.edgeB[e]
+        if (same && (gp === ga || gp === gb)) continue
+        // Nothing in this pair can move: there is nothing to solve or to check.
+        if (wp === 0 && W[ga] === 0 && W[gb] === 0) continue
+
+        const d0 = pointSegment(px, py, from[ga * 2], from[ga * 2 + 1], from[gb * 2], from[gb * 2 + 1])
+        if (!(d0 <= reach)) continue
+        const t0 = seg.t
+
+        let m = margin
+        if (same) {
+          // Parts of one outline can sit closer at rest than the margin (a
+          // notch, a thin limb). Never ask a body to hold itself further
+          // apart than half of what it was built with.
+          const la = ga - B.base, lb = gb - B.base
+          const r = pointSegment(
+            A.rest[i * 2], A.rest[i * 2 + 1],
+            B.rest[la * 2], B.rest[la * 2 + 1], B.rest[lb * 2], B.rest[lb * 2 + 1],
+          )
+          if (r * 0.5 < m) m = r * 0.5
+          // restore the scratch values for the pair itself
+          pointSegment(px, py, from[ga * 2], from[ga * 2 + 1], from[gb * 2], from[gb * 2 + 1])
+        }
+
+        const c = this.nextContact()
+        c.bi = bi; c.pi = i; c.bj = bj
+        c.ea = ga - B.base; c.eb = gb - B.base
+        c.gp = gp; c.ga = ga; c.gb = gb
+        c.t = t0
+        c.d0 = d0
+        // Above the floor a pair may close down to it. Already below it (a
+        // squeeze the solver could not resolve), it may not close at all —
+        // the sliver of slack only keeps rounding from reading as approach.
+        c.floor = d0 >= floorSep ? floorSep : d0 * 0.999999
+        c.margin = m
+        c.side = t0 > 0 && t0 < 1 ? (seg.cross > 0 ? 1 : seg.cross < 0 ? -1 : 0) : 0
+
+        if (d0 > 1e-12) {
+          c.n0x = (px - seg.qx) / d0
+          c.n0y = (py - seg.qy) / d0
+        } else {
+          const ex = from[gb * 2] - from[ga * 2], ey = from[gb * 2 + 1] - from[ga * 2 + 1]
+          const len = Math.hypot(ex, ey) || 1
+          c.n0x = ey / len
+          c.n0y = -ex / len
+        }
+        c.nx = c.n0x
+        c.ny = c.n0y
+
+        const u = 1 - t0
+        c.preVn =
+          (V[gp * 2] - V[ga * 2] * u - V[gb * 2] * t0) * c.n0x +
+          (V[gp * 2 + 1] - V[ga * 2 + 1] * u - V[gb * 2 + 1] * t0) * c.n0y
+      }
+    }
+
   }
 
   /** Wall contacts for every particle that could reach a wall this substep. */
@@ -867,6 +966,7 @@ export class World {
       // Two fixed bodies never collide, so they may touch or overlap freely —
       // that is how level geometry is assembled out of slabs.
       if (body.isStatic && other.isStatic) continue
+      if (!body.collidesWith(other)) continue
       if (pairGap(A, this.poly(other, other.x), tol) < tol) return false
     }
     if (this.params.selfCollision && !body.selfTangled && !(selfGap(A) > 0)) return false
@@ -1230,7 +1330,7 @@ export class World {
             continue
           }
           let vx = b.v[i * 2] * dampFactor
-          let vy = b.v[i * 2 + 1] * dampFactor - p.gravity * h
+          let vy = b.v[i * 2 + 1] * dampFactor - p.gravity * b.gravityScale * h
           if (!Number.isFinite(vx) || !Number.isFinite(vy)) vx = vy = 0
           b.v[i * 2] = vx
           b.v[i * 2 + 1] = vy
@@ -1241,6 +1341,7 @@ export class World {
 
       // XPBD multipliers accumulate within a substep and start fresh in the next.
       this.distance.reset()
+      this.pulleys.reset()
       this.contactCount = 0
 
       for (let it = 0; it < iterations; it++) {
@@ -1248,6 +1349,7 @@ export class World {
         // Structural constraints come after shape matching, so a joint is not
         // immediately torn apart by each body pulling toward its own rest pose.
         this.distance.solve(this.particles, h, cflStep * World.CONSTRAINT_BUDGET)
+        this.pulleys.solve(this.particles, h, cflStep * World.CONSTRAINT_BUDGET)
         for (const b of this.bodies) {
           if (b.isStatic) continue
           // Structural floor first: an edge that has been pulled to five times its

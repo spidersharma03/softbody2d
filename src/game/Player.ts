@@ -42,6 +42,8 @@ export const TUNING = {
 export class Player {
   readonly body: SoftBody
   grounded = false
+  /** floating in water: it can push off the water like ground */
+  afloat = false
   /** 1 while squished small, 0 at full size — eased, for drawing */
   squish = 0
   facing = 1
@@ -92,7 +94,7 @@ export class Player {
    * Is something holding the jelly up, and how fast is that something moving?
    * Read from the contacts of the step just taken.
    */
-  senseGround(world: World): void {
+  senseGround(world: World, surface?: Map<number, number>): void {
     const me = world.bodies.indexOf(this.body)
     const V = world.particles.v
     let n = 0, vx = 0
@@ -102,10 +104,10 @@ export class Player {
       // the normal is the direction the PARTICLE is pushed
       if (c.bi === me && c.bj !== me && c.ny > 0.45) {
         n++
-        if (c.bj >= 0) vx += V[c.ga * 2] * (1 - c.t) + V[c.gb * 2] * c.t
+        if (c.bj >= 0) vx += surface?.get(c.bj) ?? (V[c.ga * 2] * (1 - c.t) + V[c.gb * 2] * c.t)
       } else if (c.bj === me && c.bi !== me && c.ny < -0.45) {
         n++
-        vx += V[c.gp * 2]
+        vx += surface?.get(c.bi) ?? V[c.gp * 2]
       }
     }
     this.grounded = n > 0
@@ -113,11 +115,17 @@ export class Player {
     // Smoothed and capped: a plank that is tipping or wobbling has fast-moving
     // particles, and chasing those would fling the jelly along it.
     if (n > 0) {
-      const target = Math.max(-3, Math.min(3, vx / n))
+      const target = Math.max(-12, Math.min(12, vx / n))
       this.groundVx += (target - this.groundVx) * 0.25
     } else {
       this.groundVx *= 0.9
     }
+  }
+
+  /** Something threw the jelly: it is not a jump, so letting go of jump must not cut it short. */
+  launched(): void {
+    this.rising = false
+    this.sinceGround = 1
   }
 
   /** Apply input. Call once per frame, before the world steps. */
@@ -132,12 +140,13 @@ export class Player {
     this.impact = Math.max(0, this.impact - dt * 4)
     this.lastVy = v.y
 
-    this.sinceGround = this.grounded ? 0 : this.sinceGround + dt
+    this.sinceGround = this.grounded || this.afloat ? 0 : this.sinceGround + dt
     this.sinceJumpPress = input.jumpPressed ? 0 : this.sinceJumpPress + dt
     if (input.move !== 0) this.facing = input.move
 
     // run
-    const onGround = this.sinceGround < 0.08
+    // swimming is air control, not running
+    const onGround = this.sinceGround < 0.08 && (this.grounded || !this.afloat)
     const accel = (onGround ? TUNING.groundAccel : TUNING.airAccel) * dt
     // everything below is relative to whatever the jelly is standing on
     const base = onGround ? this.groundVx : 0
@@ -185,6 +194,13 @@ export class Player {
     if (regrowing && !this.rising) {
       this.velocity(v)
       if (v.y > 0.8) this.push(0, 0.8 - v.y)
+    }
+
+    // In water, squishing small is how the jelly dives: it gives up volume, so it
+    // sinks — and it paddles down as well, so the dive is brisk, not a slow settle.
+    if (input.squish && this.afloat) {
+      this.velocity(v)
+      if (v.y > -5) this.push(0, -26 * dt)
     }
 
     // squish

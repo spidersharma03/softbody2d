@@ -108,6 +108,15 @@ export class DistanceSet implements ConstraintSet {
     this.size = 0
   }
 
+  setRest(i: number, rest: number): void {
+    if (i >= 0 && i < this.size && Number.isFinite(rest)) this.rest[i] = Math.max(0, rest)
+  }
+
+  /** Drop one constraint. */
+  remove(i: number): void {
+    if (i >= 0 && i < this.size) this.alive[i] = 0
+  }
+
   /** Drop every constraint that touches this body. */
   removeForBody(bodyId: number): void {
     for (let i = 0; i < this.size; i++) {

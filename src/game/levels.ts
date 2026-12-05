@@ -1,4 +1,6 @@
 import type { Level, LevelSpec } from './Level'
+import { WORKSHOP } from './levels2'
+import { WATERWORKS } from './levels3'
 
 /**
  * The ten levels. The world is 24 wide and 13.5 tall, origin bottom-left.
@@ -9,7 +11,7 @@ import type { Level, LevelSpec } from './Level'
  *   fits a gap of 1.3 as it is, and 0.8 squished
  * Levels keep a margin inside those numbers.
  */
-export const LEVELS: LevelSpec[] = [
+const KITCHEN: LevelSpec[] = [
   {
     name: 'First Wobble',
     hint: '← → to roll · SPACE to jump',
@@ -184,3 +186,15 @@ export const LEVELS: LevelSpec[] = [
     },
   },
 ]
+
+export interface Chapter { name: string; blurb: string; levels: LevelSpec[] }
+
+export const CHAPTERS: Chapter[] = [
+  { name: 'The Kitchen', blurb: 'Learn to wobble', levels: KITCHEN },
+  { name: 'The Workshop', blurb: 'Pulleys, belts, balloons and things that go boing', levels: WORKSHOP },
+  { name: 'The Waterworks', blurb: 'Float, dive, flood and fizz', levels: WATERWORKS },
+]
+CHAPTERS.forEach((c, i) => c.levels.forEach(l => { l.chapter = i }))
+
+/** Every level, in order. */
+export const LEVELS: LevelSpec[] = CHAPTERS.flatMap(c => c.levels)

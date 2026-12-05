@@ -1208,6 +1208,105 @@ section('no penetration, no blow-up')
   }
 }
 
+section('collision filter, muscles and pulleys')
+{
+  const P = (b: SoftBody) => ({ x: b.x, n: b.n, outline: b.outline })
+  const cy = (b: SoftBody) => { const c = { x: 0, y: 0 }; b.centreOfMass(c); return c.y }
+
+  // Parts of one jointed thing share a group and pass through each other.
+  {
+    const w = new World()
+    const a = w.add(new SoftBody(disk(0, 1.2, 1, 14)))
+    const b = w.add(new SoftBody(disk(0.3, 4, 1, 14)))
+    a.group = b.group = 5
+    const c = w.add(new SoftBody(disk(0, 7.5, 1, 14)))
+    run(w, 3)
+    ok('two bodies in one group come to rest inside each other', pairGap(P(a), P(b), 0, 0.25) < 0 && Math.abs(cy(a) - cy(b)) < 0.3, `centres ${cy(a).toFixed(2)} and ${cy(b).toFixed(2)}`)
+    ok('a body outside the group still collides with both', pairGap(P(a), P(c), 0, 0.25) > 0 && pairGap(P(b), P(c), 0, 0.25) > 0)
+    ok('the audit does not count the filtered pair', problems(audit(w)).length === 0, problems(audit(w)).join(', '))
+    ok('nothing blew up', finite(a) && finite(b) && finite(c))
+  }
+
+  // A body on no layer is scenery: everything goes through it.
+  {
+    const w = new World()
+    const ghost = w.add(new SoftBody(box(0, 2, 6, 1, 4, 1)).pinAll())
+    ghost.layer = 0
+    const d = w.add(new SoftBody(disk(0, 6, 0.8, 14)))
+    let lowest = Infinity
+    for (let f = 0; f < 90; f++) { w.step(1 / 60); d.updateAABB(); lowest = Math.min(lowest, d.minY) }
+    ok('a body falls through a ghost to the floor', lowest < 0.05, `got no lower than ${lowest.toFixed(2)}`)
+    ok('… and the audit agrees that is allowed', problems(audit(w)).length === 0, problems(audit(w)).join(', '))
+    const w2 = new World()
+    w2.add(new SoftBody(box(0, 2, 6, 1, 4, 1)).pinAll())
+    const e = w2.add(new SoftBody(disk(0, 6, 0.8, 14)))
+    run(w2, 3)
+    ok('the same slab on the default layer holds one up', cy(e) > 3.1, `rests at ${cy(e).toFixed(2)}`)
+  }
+
+  // Changing a joint's rest length moves what it holds: a muscle.
+  {
+    const w = new World()
+    w.params.gravity = 0
+    const a = w.add(new SoftBody(disk(-1.5, 6, 0.6, 12)))
+    const b = w.add(new SoftBody(disk(1.5, 6, 0.6, 12)))
+    const j = w.addDistance(a, 0, b, 0)
+    run(w, 0.5)
+    const d0 = Math.hypot(a.x[0] - b.x[0], a.x[1] - b.x[1])
+    w.setDistanceRest(j, 5)
+    run(w, 2)
+    const d1 = Math.hypot(a.x[0] - b.x[0], a.x[1] - b.x[1])
+    close('a joint starts at the separation it was made with', d0, 3, 0.02)
+    close('lengthening its rest pushes the two apart to match', d1, 5, 0.05)
+    w.setDistanceRest(j, NaN)
+    run(w, 0.5)
+    ok('a non-finite rest length is ignored', finite(a) && finite(b) && Math.abs(Math.hypot(a.x[0] - b.x[0], a.x[1] - b.x[1]) - 5) < 0.05)
+  }
+
+  // A pulley: one rope over two fixed wheels. The heavy side goes down, the
+  // light side comes up by the same amount.
+  {
+    const w = new World()
+    const heavy = w.add(new SoftBody(disk(-3, 5, 0.8, 14), { density: 3 }))
+    const light = w.add(new SoftBody(disk(3, 5, 0.8, 14), { density: 1 }))
+    const L = Math.hypot(heavy.x[0] + 3, heavy.x[1] - 11) + Math.hypot(light.x[0] - 3, light.x[1] - 11)
+    w.addPulley(heavy, 0, light, 0, -3, 11, 3, 11)
+    const h0 = heavy.x[1], l0 = light.x[1]
+    let worst = 0
+    // stop while the heavy one is still in the air: once it lands the rope goes
+    // slack and the light one carries on up on its own
+    for (let f = 0; f < 45; f++) {
+      w.step(1 / 60)
+      worst = Math.max(worst, Math.hypot(heavy.x[0] + 3, heavy.x[1] - 11) + Math.hypot(light.x[0] - 3, light.x[1] - 11) - L)
+    }
+    ok('the heavy side of a pulley descends and the light side rises', heavy.x[1] < h0 - 1 && light.x[1] > l0 + 1, `heavy ${(heavy.x[1] - h0).toFixed(2)}, light ${(light.x[1] - l0).toFixed(2)}`)
+    close('what one side pays out the other takes in', (h0 - heavy.x[1]) - (light.x[1] - l0), 0, 0.15)
+    ok('the rope never gets longer than it is', worst < 0.05, `stretched by ${worst.toFixed(3)}`)
+  }
+
+  // Per-body gravity: a balloon.
+  {
+    const w = new World()
+    const up = w.add(new SoftBody(disk(-2, 3, 0.7, 12)))
+    const down = w.add(new SoftBody(disk(2, 3, 0.7, 12)))
+    up.gravityScale = -0.5
+    run(w, 3)
+    ok('a body with negative gravity rises while its neighbour stays down', cy(up) > 8 && cy(down) < 1.5, `${cy(up).toFixed(2)} and ${cy(down).toFixed(2)}`)
+  }
+
+  // The contact search sweeps along x; it must find what the old all-pairs
+  // search found. A long row of bodies dropped together is the case where a
+  // missed neighbour would show up as an overlap.
+  {
+    const w = new World()
+    w.bounds = { minX: -40, maxX: 40, minY: 0, maxY: 14 }
+    for (let i = 0; i < 40; i++) w.add(new SoftBody(disk(-36 + i * 1.85 + (i % 3) * 0.2, 1.5 + (i % 4) * 2.4, 0.85, 12)))
+    let bad = 0
+    for (let f = 0; f < 240; f++) { w.step(1 / 60); if (f % 4 === 0 && problems(audit(w)).length) bad++ }
+    ok('forty bodies in a row, dropped in a heap, never overlap', bad === 0, `${bad} bad frames`)
+  }
+}
+
 section('performance')
 {
   const world = new World()

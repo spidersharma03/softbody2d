@@ -11,33 +11,146 @@ npm test         # headless solver checks (171)
 npm run stress   # explosion hunter: sweeps parameters, shapes, drags, piles
 npm run torture  # tries to force an overlap or a blow-up; audits every frame
 npm run levels   # builds and bot-plays every level of the game
+npm run bunny    # builds and bot-plays every region of the second game
 npm run build    # typecheck + production bundle
 ```
 
 ## Gloop — the game
 
-`http://localhost:5173/game.html` is a ten-level platformer built on the engine:
-a small green jelly rolling, jumping and squishing its way home.
+`http://localhost:5173/game.html` is a thirty-level platformer built on the
+engine: a small jelly rolling, jumping, squishing and swimming its way home.
 
-**← →** roll · **Space** jump (hold for higher) · **↓** squish small · **R** retry
-· **Esc** levels · **M** mute. Each room has three stars and keeps your best time;
-dying puts you straight back at the start.
+**← →** roll · **Space** jump (hold for higher) · **↓** squish small (in water:
+dive) · **R** retry · **Esc** levels · **M** sound · **N** music. Each room has
+three stars and keeps your best time; dying puts you straight back at the start.
+Stars unlock new looks for the jelly.
+
+| Chapter | What it adds |
+| --- | --- |
+| 1 · The Kitchen | crates, a rope bridge, a see-saw, a wrecking ball, lifts, doors and switches |
+| 2 · The Workshop | bounce pads, wind, conveyor belts, a pulley and counterweight, swings on rods / springs / ropes, a cart on a ramp, a balloon raft, driven wheels, glass, a key and lock |
+| 3 · The Waterworks | water: floating, diving, a tap that fills a tank, a raft, fire that water puts out, a water wheel that runs a lift, a canal lock, acid with moored pads |
 
 Everything solid is a soft body. Fixed geometry is a body with every particle
 pinned (`body.pinAll()`); a moving platform, lift or door is the same body with a
 velocity (`body.kinematic`), so contacts see it coming and friction carries
-whatever rides on it. The levels use distance joints for a rope bridge, a `Max`
-joint as a wrecking ball's rope, a single pinned particle as a pivot, and
-per-body `alpha`/`beta` so a wobbly character can stand on a firm crate. The
-player is an ordinary body: input only ever edits its particles' *velocities*
-between steps, so every guarantee below holds for it too.
+whatever rides on it. The player is an ordinary body: input only ever edits its
+particles' *velocities* between steps, so every guarantee below holds for it too.
+The same rule covers every machine in the game — motors, belts, wind, bounce
+pads and buoyancy all act by editing velocities, never positions.
+
+Joints used by the levels:
+
+- **rod** — a distance constraint (`world.addDistance`)
+- **rope** — the same with `DistanceKind.Max`: holds when taut, slack otherwise.
+  A rope can be cut (`world.removeDistance`)
+- **spring** — a distance constraint with compliance
+- **pivot / axle** — one pinned particle; a wheel is a disk pinned at its hub
+- **pulley** — `world.addPulley`: one rope over two fixed wheels,
+  `|a − p| + |b − q| ≤ L` (`src/core/constraints/PulleySet.ts`)
+- **wheel joint** — two rods from a wheel's hub to a deck: a cart
+
+`body.gravityScale` makes a balloon (negative) out of an ordinary body.
+
+### Water
+
+`src/game/Water.ts` is a particle fluid: SPH density and pressure, solved in the
+prediction–relaxation form of Clavet, Beaudoin & Poulin (2005), which stays calm
+at any time step. It is a separate system from the soft bodies and couples both
+ways. A water particle that ends up inside an outline is put back outside it, so
+bodies displace water. Bodies get Archimedes' lift from how much of their
+outline is under, drag toward the local flow, and the momentum of water that
+runs into them — which is what turns the water wheel. The jelly floats at full
+size and sinks when squished, because squishing halves its volume and keeps its
+weight. Water is not covered by the engine's no-overlap guarantee: it is pushed
+out of bodies each step rather than proven never to enter them.
 
 `npm run levels` checks that each level is built without overlaps, that the
 overlap audit stays clean while it is played, and that it can actually be
 finished — by a scripted bot using the same four inputs a person has.
 
-Code is in `src/game/` (`levels.ts` is the level data, `Level.ts` the builders
-and rules, `Player.ts` the controller, `Draw.ts` the canvas renderer).
+Code is in `src/game/`: `levels.ts`, `levels2.ts`, `levels3.ts` are the level
+data, `Level.ts` the builders and rules, `Player.ts` the controller, `Water.ts`
+the fluid, `Draw.ts` the canvas renderer, `Sound.ts` the effects and the music
+(a small sequencer; no audio files).
+
+## Hazel — the second game
+
+`http://localhost:5173/bunny.html` is an exploration game on the same engine: a
+soft bunny crossing four stretches of country, each several screens wide, with a
+burrow at the far end that wants carrots.
+
+**← →** hop along · **Shift** run · **Space** jump (hold for higher) · **↓**
+crouch · **R** back to the last signpost · **Esc** map · **M** sound · **N**
+music. There is no dying. Carrots open the burrow; three golden carrots are
+hidden in each region; a page of field notes fills in as things are tried for the
+first time.
+
+| Region | What is in it | The burrow teaches |
+| --- | --- | --- |
+| 1 · Clover Meadow | apple trees, a see-saw, a pond with lily pads, a springy mushroom, a hay bale to push, a rope bridge, dandelion clocks | **ear glide** — hold jump in the air |
+| 2 · Willow River | a river that runs (a spring at one end, a weir at the other), a moored log, a turtle that ferries, a water wheel, a long glide over a marsh | **thump** — press down in the air |
+| 3 · Whispering Woods | a wall and a floor of cracked stone, a walk between tree houses, a swing, a frog pond, a ring of mushrooms | **super hop** — crouch, then jump |
+| 4 · Windy Hilltop | cliffs that need the super hop, updrafts to glide on, home | — |
+
+### The bunny
+
+Hazel is seven soft bodies — torso, head, two ears, two feet, a tail — and the
+springs between them. Each part is held to its neighbour by a *brace*: two of its
+particles, each tied by a spring to three particles of the neighbour. Three
+anchors, not two, because with two every pose has a mirror image the springs
+like just as well, and a foot can flip to above the back.
+
+Nothing is posed by writing positions. An animation is a change in the **rest
+lengths** of those springs (`World.setDistanceRest`), and the solver moves the
+parts to match, against gravity and the ground:
+
+- **Walking** carries each foot round a loop under the torso. The planted foot
+  holds the ground by friction while the torso rides over it; the other lifts and
+  swings forward. The gait's phase advances with distance covered, so the planted
+  foot does not skate.
+- **Running** shortens the time on the ground, brings the two feet nearly into
+  step — a bound — and lays the ears back.
+- **Turning round** is the head and tail swapping ends: their targets cross over
+  the torso.
+- **Jumping** tucks the feet on the way up and reaches for the ground on the way
+  down. **Crouching** shortens the legs and flattens the ears. **Gliding** holds
+  the ears out to the sides.
+- The ears are braced loosely, so they trail and flop on their own.
+
+The seven bodies share a collision *group*, so they pass through each other and
+can overlap like the parts of a drawing; each still collides with the world.
+
+Three things are helped along, so the controls answer at once. Running speed and
+jumps are also applied as the same change of velocity to every particle of every
+part, which moves the animal without disturbing its pose. A torque holds the
+whole animal square to the ground it stands on, and level in the air. And a
+landing's rebound through the leg springs is damped. All three edit velocities
+only, between steps.
+
+### The world
+
+The ground is a row of fixed polygons under one height line. A tree is a trunk
+rooted in the ground with a canopy linked to it by rods and springs; apples hang
+from the canopy on ropes that are cut when it is shaken. A bridge is planks
+hinged end to end on short ropes — and each plank is also roped straight to both
+ends, because a chain of ropes solved one link at a time stretches like elastic.
+The river is the particle water from Gloop, fed by a spring and held to a level
+by a weir. Lily pads and the turtle get extra lift and are turned upright, so
+they can carry the bunny.
+
+Things the bunny walks in front of — trunks, grass, flowers, reeds, bushes — are
+soft bodies on no collision layer. They are still simulated, and the bunny stirs
+them by handing them some of its velocity as it passes.
+
+`npm run bunny` checks that every region is built with nothing touching and no
+fixed body out of place, that the overlap audit stays clean while it is played,
+that a scripted bot with the player's keys can reach the burrow with the carrots
+it asks for, and that the two places meant to need an ability cannot be passed by
+a hopping bot without it.
+
+Code is in `src/bunny/`: `Bunny.ts` the rig and gait, `Region.ts` the builders
+and rules, `regions.ts` the four regions, `Draw.ts` the renderer.
 
 ## Controls
 
@@ -120,6 +233,15 @@ is convex.
 - **Resolution** — mass-weighted projection along the contact normal, solved last
   so contacts win over shape matching, then restitution and Coulomb friction
   impulses at the velocity level.
+
+- **Which pairs are looked at** — bodies are swept along x, so only those whose
+  motions overlap there are tested against each other; the pairs found are then
+  visited in body order, so the result does not depend on where things are.
+- **A filter** — `body.layer` is a bit mask and two bodies collide only if their
+  layers share a bit; bodies with the same non-zero `body.group` never collide.
+  A group is for the parts of one jointed thing, which are held together by
+  joints and may overlap; layer 0 is scenery that everything passes through. The
+  guarantee is per colliding pair: it says nothing about pairs filtered out.
 
 The fill is drawn from the current outline, re-triangulated every frame, so what
 is on screen is exactly the outline the guarantee covers.
@@ -264,6 +386,7 @@ src/geom/       triangulation, shape builders
 src/render/     three.js renderer, debug overlays
 src/ui/         control panel
 src/game/       Gloop: levels, player controller, canvas renderer
+src/bunny/      Hazel: the jointed bunny, regions, canvas renderer
 src/test/       headless solver checks
 ```
 
@@ -271,5 +394,6 @@ src/test/       headless solver checks
 
 - Müller, Heidelberger, Teschner, Gross (2005) — *Meshless Deformations Based on
   Shape Matching*
+- Clavet, Beaudoin, Poulin (2005) — *Particle-based Viscoelastic Fluid Simulation*
 - Macklin, Müller, Chentanez (2016) — *XPBD: Position-Based Simulation of Compliant
   Constrained Dynamics*

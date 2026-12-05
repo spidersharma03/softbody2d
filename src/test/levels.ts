@@ -34,7 +34,7 @@ const runTo = (x: number, act: Act = R): Phase => s => (act.move! > 0 ? s.x >= x
 const leap = (move: number, minFrames = 8): Phase => s => (s.t > minFrames && s.grounded) ? 'next' : { move, jump: true }
 /** A short hop: jump tapped, not held. */
 const hopOver = (move: number, hold = 6): Phase => s => (s.t > hold + 2 && s.grounded) ? 'next' : { move, jump: s.t < hold }
-const wait = (frames: number, act: Act = idle): Phase => s => s.t >= frames ? 'next' : act
+const wait = (frames: number, act: Act | ((s: S) => Act) = idle): Phase => s => s.t >= frames ? 'next' : typeof act === 'function' ? act(s) : act
 const until = (cond: (s: S) => boolean, act: Act | ((s: S) => Act) = idle): Phase => s => cond(s) ? 'next' : typeof act === 'function' ? act(s) : act
 /** Come to rest at x — and stay there, which is what finishes a level. */
 const park = (x: number): Phase => s => ({ move: Math.abs(x - s.x) < 0.35 ? 0 : (x - s.x > 0 ? (s.vx > 3 ? 0 : 1) : (s.vx < -3 ? 0 : -1)) })
@@ -101,6 +101,68 @@ BOTS[8] = [s => {
   return mx < 10.05 ? nudge(3.5) : { move: behind < 1.2 ? -1 : 0 }
 }]
 
+/** Head for x, in the air or on the ground. */
+const steer = (x: number): ((s: S) => Act) => s => ({ move: Math.abs(x - s.x) < 0.3 ? 0 : x > s.x ? (s.vx > 4 ? 0 : 1) : (s.vx < -4 ? 0 : -1) })
+const glassLeft = (s: S) => s.lv.slabs.filter(k => k.kind === 'glass').length
+const L = { move: -1 } as Act
+
+// ---- chapter two: the workshop
+BOTS.push(
+  // 11 Boing
+  [runTo(6.2), until(s => s.grounded && s.y > 5 && s.t > 20, steer(10.6)), runTo(13.2), until(s => s.grounded && s.y > 9 && s.t > 20, steer(18.6)), park(20.5)],
+  // 12 Updraft
+  [runTo(5.4), until(s => s.y > 9.4, steer(6)), until(s => s.grounded && s.x > 10, R), runTo(10.9), leap(1), park(21.5)],
+  // 13 Assembly Line
+  [runTo(8.2), leap(1), bumble(21.9), park(22.6)],
+  // 14 Counterweight
+  [until(s => s.cx(s.dyn('ball')) > 7.6, R), until(s => s.y > 6.6 && s.t > 60, steer(6)), wait(50, steer(6)), runTo(7.0), leap(1), park(20)],
+  // 15 Swing Shift
+  [runTo(4.6), hopOver(1, 2), runTo(8.0), leap(1), runTo(12.7), leap(1), runTo(17.4), leap(1), park(21.6)],
+  // 16 Runaway Cart
+  [runTo(1.3), until(s => s.grounded && s.t > 10 && s.y > 4.9, s => ({ move: 1, jump: s.t < 14 })), until(s => s.cx(s.dyn('plank')) > 18.4, s => ({ move: s.cx(s.dyn('plank')) + 0.2 - s.x > 0.25 ? 1 : s.cx(s.dyn('plank')) + 0.2 - s.x < -0.25 ? -1 : 0 })), bumble(22.2), park(22.7)],
+  // 17 Balloon Day
+  [
+    bumble(8.9), until(s => s.y > 7.5 && s.t > 60, s => steer(s.cx(s.dyn('plank')))(s)), wait(60, s => steer(s.cx(s.dyn('plank')))(s)),
+    until(s => s.x > s.cx(s.dyn('plank')) + 1.3, R), leap(1), park(20),
+  ],
+  // 18 Gear Box
+  [bumble(4.9), leap(1), bumble(16.4), park(21.2)],
+  // 19 Smash and Grab
+  [runTo(5.5), until(s => glassLeft(s) === 0, steer(5.5)), until(s => s.lv.locks[0].open, R), wait(70), park(22.9)],
+  // 20 The Big Machine
+  [
+    bumble(9.3), until(s => s.grounded && s.y > 5.4 && s.t > 20, steer(11.9)),
+    until(s => s.cx(s.dyn('crate')) > 15.0, R), leap(1, 4), until(s => s.y > 10.3, steer(18)), park(22.1),
+  ],
+)
+
+// ---- chapter three: the waterworks
+BOTS.push(
+  // 21 Bath Time
+  [bumble(19.6), park(21)],
+  // 22 Sink or Swim
+  [runTo(8.4), until(s => s.x > 13.6, { move: 1, squish: true }), bumble(19.4), park(21)],
+  // 23 Fill 'er Up
+  [runTo(7.9, L), until(s => s.y > 4.3, steer(8.9)), bumble(12.6), park(19.5)],
+  // 24 Ferry
+  [runTo(4.8), until(s => s.x > 6.8, s => ({ move: s.vx < 2 ? 1 : 0 })), until(() => false, s => ({ move: s.cx(s.dyn('plank')) - s.x > 2.7 ? 1 : s.vx < 1.3 ? 1 : 0 }))],
+  // 25 Fire Drill
+  [runTo(4.1), until(s => s.lv.fires[0].heat <= 0, steer(4.1)), bumble(19.6), park(21)],
+  // 26 Water Wheel
+  [runTo(3.9), bumble(12.6), until(s => s.cy(s.slab('mover')) < 0.25 && s.t > 30, steer(13.0)), runTo(15.2), until(s => s.y > 7.0, steer(15.2)), park(21)],
+  // 27 Canal Lock
+  [runTo(3.9), wait(20), runTo(6.7), until(s => s.cy(s.slab('door')) > 6.9, steer(6.7)), wait(240, steer(9.8)), bumble(13.4), park(18)],
+  // 28 Lily Pads
+  [runTo(4.4), hopOver(1), runTo(7.9), hopOver(1), runTo(11.3), hopOver(1), runTo(14.7), hopOver(1), runTo(18.1), leap(1), park(21.5)],
+  // 29 Sunken Treasure
+  [runTo(4.6), until(s => s.x > 6.6, s => ({ move: s.vx < 2 ? 1 : 0 })), wait(50, { squish: true }), until(s => s.lv.locks[0].open, { move: 1, squish: true }), bumble(18.4), wait(60), park(22.2)],
+  // 30 The Deep End
+  [
+    runTo(3.0), until(s => s.lv.fires[0].heat <= 0, steer(3.0)), bumble(13.2),
+    until(s => s.x > 17.4, { move: 1, squish: true }), bumble(20.9), until(s => s.grounded && s.y > 7 && s.t > 20, steer(23)), park(23),
+  ],
+)
+
 let failures = 0
 const report = (ok: boolean, text: string) => { if (!ok) failures++; console.log(`  ${ok ? '✓' : '✗'} ${text}`) }
 
@@ -140,6 +202,7 @@ LEVELS.forEach((spec, index) => {
     }
     if (act === 'next') act = idle
     s.t++
+    if (process.env.WN && frame % 60 === 0) console.log('   water', lv.water?.n)
     if (TRACE && frame % TRACE === 0) {
       const others = [...lv.skins].filter(([, k]) => k.kind !== 'player').map(([b, k]) => `${k.kind}(${s.cx(b).toFixed(1)},${s.cy(b).toFixed(1)})`).join(' ')
       const mv = lv.slabs.filter(k => k.kind !== 'wall').map(k => `${k.kind}(${s.cx(k.body).toFixed(1)},${s.cy(k.body).toFixed(1)})`).join(' ')
