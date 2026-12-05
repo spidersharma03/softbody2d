@@ -7,8 +7,9 @@ dependencies.
 ```bash
 npm install
 npm run dev      # http://localhost:5173
-npm test         # headless solver checks (132)
+npm test         # headless solver checks (171)
 npm run stress   # explosion hunter: sweeps parameters, shapes, drags, piles
+npm run torture  # tries to force an overlap or a blow-up; audits every frame
 npm run build    # typecheck + production bundle
 ```
 
@@ -58,22 +59,44 @@ vertex is favoured by solve order.
 
 ### Collision
 
-A convex rest shape deforms into a concave current shape, so whole-polygon SAT is
-invalid. Instead the rest polygon is triangulated once (ear clipping; a hub fan for
-disks and blobs). Topology never changes, so the triangles stay a valid cover of the
-body however far it bends, and each one is always convex.
+**Nothing overlaps, ever.** That is an invariant of the step, not something the
+solver approaches: every substep starts from a state in which no outline crosses
+another, and is not allowed to end in anything else.
 
-- **Broad phase** — per-body AABB, then a uniform spatial hash over triangle AABBs,
-  run once per frame on inflated boxes so the candidate set survives every substep.
-- **Narrow phase** — triangle-vs-triangle SAT (≤6 axes), then particle-vs-triangle
-  contacts mapped back to particles by barycentric weights. Where two triangles
-  cross without either containing a vertex of the other, the SAT minimum translation
-  vector is used instead.
-- **Self collision** falls out of the same path; triangles sharing a vertex are
-  excluded.
-- **Resolution** — mass-weighted projection along the contact normal, solved last so
-  contacts win over shape matching, then restitution and Coulomb friction impulses
-  at the velocity level.
+A convex rest shape deforms into a concave current shape, so whole-polygon SAT is
+invalid. Collision therefore never looks at shapes. In 2D every collision between
+two outlines starts with a particle of one touching an edge of the other — two
+edges cannot begin to cross without an endpoint passing through first — so the
+only primitive is **point vs segment**, and it does not care whether the outline
+is convex.
+
+- **Contacts are speculative.** Each substep, every particle/edge pair that could
+  come within reach gets a contact that keeps the pair `contactMargin` apart
+  (0.025, about a pixel). Approaches are stopped before they become overlaps;
+  nothing is ever pushed out of anything.
+- **The result is checked.** For every such pair a conservative continuous test
+  (`safeFraction`, conservative advancement with a directional bound) examines the
+  whole straight-line motion of the substep and either proves the gap stays above
+  `minSeparation` (0.0025) or reports how much of the motion is safe.
+- **A failing pair is fixed, or cut back.** It first gets hard half-plane
+  constraints and the contacts are re-solved. Whatever still fails has the motion
+  of its three particles cut back to the proven-safe fraction, and the list is
+  re-tested until a full pass is clean. Cuts only shorten motion and a particle
+  that has not moved cannot fail, so this always terminates in a safe state. An
+  unconverged solver costs a little momentum instead of an overlap.
+- **Self collision** is the same test against a body's own outline, so an outline
+  cannot pass through itself or turn inside out.
+- **Changes from outside the step** — a body added, teleported to its rest shape,
+  or written to directly — are checked before stepping. A clear state is accepted;
+  otherwise the change is replayed as a motion through the same test. A body added
+  where there is no room starts small at the nearest free point and grows.
+  `world.canPlace(shape)` and `world.tryResetToRest(body)` are the polite versions.
+- **Resolution** — mass-weighted projection along the contact normal, solved last
+  so contacts win over shape matching, then restitution and Coulomb friction
+  impulses at the velocity level.
+
+The fill is drawn from the current outline, re-triangulated every frame, so what
+is on screen is exactly the outline the guarantee covers.
 
 ### Constraints
 
@@ -106,22 +129,39 @@ pair of flat integers.
 ### Loop
 
 ```
-per frame:   broad phase
-per substep: predict → narrow phase
+per frame:   check anything changed from outside the step
+per substep: predict
              → k×(shape match, distance constraints, area, grab, contacts)
+             → continuous check → fix or cut back
              → v = Δx/h → restitution + friction
 ```
 
 ## Stability
 
-`npm run stress` sweeps the parameter grid, every shape solo and in pairs, violent
-mouse drags, cluster settings and crowded piles, and reports anything that loses
-control. It distinguishes an **explosion** (non-finite state, a body launched or
-escaping, inverted, collapsed, or the CFL clamp firing repeatedly) from a **fold**
-(a soft body's outline crossing itself), because they have different causes.
+**Nothing blows up.** Velocity is `Δx/h`, so an explosion is always a particle
+that moved too far in one substep, and that is bounded by construction: every
+particle has a displacement budget (no further off the path its body took in the
+first solver pass than as far again as it has already moved, plus slack), there
+is a speed limit of one cell per substep, and any non-finite value is replaced
+with the position the particle started the substep at. The budget is also what
+makes the contact list complete — "every pair that could come close" is only well
+defined when motion is bounded.
 
-Five explosion sources were found and fixed; each has a regression test under
-"stability guards":
+`npm run torture` tries to break both promises. It fires bodies at each other at
+the speed limit, thrashes a grabbed particle around a full box, drives a pinned
+body through a pile by writing its particles directly, adds bodies on top of one
+another, teleports pressed bodies to their rest shape, toggles self collision
+while a strip folds, and walks every UI slider across its whole range mid-run. An
+audit that shares no state with the step re-derives overlap from particle
+positions after every frame: 42 scenarios, 40 020 frames, zero overlaps, and the
+smallest gap seen anywhere is exactly `minSeparation`.
+
+`npm run stress` sweeps the parameter grid, every shape solo and in pairs, violent
+mouse drags, cluster settings and crowded piles (143 scenarios, all clean,
+including outline self-intersection, which the previous contact system could not
+prevent on very soft bodies).
+
+Sources of explosion that were found and fixed, each with a regression test:
 
 1. **Mass spread.** Area-weighted mass gives sliver triangles almost no mass — the
    biped reached 270:1 inside one body. Since every correction is weighted by
@@ -131,85 +171,69 @@ Five explosion sources were found and fixed; each has a regression test under
    rescaled, so total mass is unchanged.
 2. **The linear-deformation goal.** Normalising `T` to unit determinant does *not*
    bound it: the singular values become √k and 1/√k for condition number k, so a
-   body crushed to 1% of its height produced a goal stretching 10x, and 0.05%
-   produced 45x. Shape matching became a launcher at high β. The goal transform's
-   singular values are now clamped via a closed-form 2×2 SVD.
+   body crushed to 1% of its height produced a goal stretching 10x. The goal
+   transform's singular values are now clamped via a closed-form 2×2 SVD.
 3. **The mouse grab teleported.** An unbounded position jump becomes Δx/h of
    velocity. Now capped to a fraction of the CFL step.
-4. **Contact stacking.** The solve is Gauss-Seidel, so each contact applies its
-   full correction in turn; a particle caught between sixteen overlapping
-   triangles was corrected sixteen times and launched. Corrections are now divided
-   by the busiest particle in the contact, with both sides scaled by the same
-   factor so momentum is still conserved.
-5. **No structural constraint independent of α.** Shape matching is the only
-   thing holding a mesh together, and its strength *is* α — so α = 5% does not
-   merely soften a body, it removes almost all of its internal structure while
-   contacts keep acting at full strength. In a 19-body pile the worst
-   triangulation edge reached **106× its rest length**. No clamp fixes this: the
-   failure is thousands of tiny inconsistent corrections accumulating, not one
-   oversized step, and a tighter clamp only makes bodies less able to respond to
-   contacts. It needed a missing constraint — inequality limits on edge length
-   (`maxStretch`/`minStretch`), inactive in normal use (a healthy body runs at
-   1.04×) so they add no stiffness.
-6. **Contacts exiting through interior edges.** Particle-vs-triangle push-out
-   chose the nearest edge, which is often shared with the neighbouring triangle —
-   so the particle stayed inside the body, got pushed again next substep, and the
-   body walked sideways. 68% of a stack's contacts were resolving this way. Only
-   boundary edges are valid exits now.
-7. **Penetration recovery manufacturing energy.** Velocity is derived as Δx/h,
-   which turns a positional push-out into real kinetic energy — a 0.26 shove
-   becomes 125 units/s. A settling stack's total energy grew 309 → 1091 with
-   restitution and friction both zero. Contact corrections are now relaxed
-   (Baumgarte-style) and subtracted from Δx before dividing by h, so separation
-   speed comes from restitution where it belongs. Energy is now flat to 1.04×.
-8. **Self-collision on adjacent material.** Two triangles near each other in space
-   are not necessarily a fold. Self collision now requires separation measured in
-   triangle *hops along the mesh*. The hop graph must be built on shared **edges**:
-   ear clipping leaves one vertex shared by many triangles, so a vertex graph has
-   huge degree and two hops swallowed the whole mesh, silently disabling self
-   collision entirely.
+4. **No structural constraint independent of α.** Shape matching is the only
+   thing holding a mesh together, and its strength *is* α. Inequality limits on
+   edge length (`maxStretch`/`minStretch`), inactive in normal use, make shredding
+   impossible.
+5. **Pushing out of an overlap made energy.** The previous contact solver let
+   bodies overlap and pushed them apart, and every push became speed: a settling
+   stack tripled its energy with restitution and friction both zero. Overlaps no
+   longer happen, and the velocity pass takes back the separation speed that the
+   contact margin's own push accounts for. Stack energy is now flat (1.00×).
+6. **Pressure applied in one frame.** A body is created at rest area. Asked to be
+   8% larger at once it gets there in a substep or two, and with a high β the
+   extra pressure also *reshapes* it (a 2.2 × 1.2 box settles nearer 2.0 × 1.65).
+   A single box threw itself off the floor; the top of a four-stack was launched
+   from y = 4.3 to y = 7. Each body's pressure now follows the setting at a
+   limited rate (`PRESSURE_RATE`).
+7. **A body added on top of another.** There is no valid place for it, and pushing
+   the two apart afterwards is a launch (220 units/s measured). It now starts
+   small at the nearest free point and grows (`GROWTH_RATE`); peak speed 16.
+8. **A fallback that froze whole bodies.** Cutting back the motion of entire
+   bodies was safe and felt terrible — one foot corner jammed against a wall froze
+   its body for as long as the mouse pressed. Cutting back only the particles of
+   the failing pair is equally safe; cut-backs under a violent drag fell ~80×.
 
 ## Known limits
 
 These are properties of the method, not open bugs. The test suite pins them down
 rather than hiding them.
 
-- **Large mass ratios.** A heavy body resting on a very soft one (density ratio ≳6:1
-  with a low α) leaves a visible residual after one solver pass and produces large
-  transient velocities. More iterations barely help; this is the standard PBD
-  weakness. Containment is enforced as a hard invariant so it degrades into
-  squashiness rather than an explosion.
-- **Self collision under extreme crushing.** Particle-vs-triangle resolution pushes
-  out through the *nearest* edge, which for a deeply penetrating particle can be the
-  wrong way out. A thin strip crushed to a fraction of its length stays finite and
-  contained but reaches high transient speeds. Ordinary folding is fine.
-- **The speed clamp is the only non-conserving step.** Every position solve —
-  shape matching, area, distance constraints, contacts — conserves the centre of
-  mass exactly. The CFL clamp does not, by design. `world.stats.clamped` reports
-  when it engages; it stays at zero in ordinary scenes, and the tests assert that.
-- **Tall stacks slump.** A stack of four or more boxes settles rather than
-  standing: it comes fully to rest and manufactures no energy, but the boxes
-  spread out instead of staying stacked. This is the classic position-based
-  stacking weakness — contact forces have to propagate down the pile through one
-  Gauss-Seidel sweep per substep, and more iterations do not fix it. Warm-started
-  contacts or shock propagation would; neither is implemented.
-- **Very soft bodies fold.** Below roughly α = 0.1, or with small clusters, or at
-  low `pressure` on a shape with thin features, a body can fold far enough that its
-  outline crosses itself. Self collision resolves triangle overlap but cannot
-  always prevent a thin limb passing through in a single step. This is the one
-  failure mode `npm run stress` still reports; it is not explosive, and bodies
-  recover when the load is removed.
-- **Contact corrections are capped** at roughly two triangle widths per projection,
-  and particle speed is capped at one broad-phase cell per substep. Wall contacts are
-  deliberately exempt from the correction cap — a plane normal is never ambiguous, so
-  they always resolve fully.
+- **Jamming.** Non-penetration is absolute, so a configuration with no legal way
+  forward simply stops: drag a body hard into a corner that is already full and
+  the particles being crushed are held until the pressure comes off. Nothing
+  overlaps or explodes, but a jammed body is being prevented from doing something
+  impossible rather than simulated accurately. `world.stats.truncated` counts the
+  substeps where this happened; it is zero in a calm scene and 1–2% of substeps
+  in a pile being thrashed by the mouse.
+- **A visible gap.** Bodies rest `contactMargin` apart rather than touching. The
+  margin is the room contacts need to act in before anything meets.
+- **Large mass ratios.** A heavy body resting on a very soft one leaves a visible
+  residual after one solver pass. This is the standard PBD weakness; it degrades
+  into squashiness, never into overlap.
+- **The clamps are the only non-conserving steps.** Every position solve — shape
+  matching, area, distance constraints, contacts — conserves the centre of mass
+  exactly. The speed limit, the displacement budget and the cut-back do not, by
+  design. `world.stats.clamped`, `.limited` and `.truncated` report when they
+  engage; all three stay at zero in ordinary scenes, and the tests assert that.
+- **Soft stacks wobble apart.** With stiff settings (α ≈ 0.85, β ≈ 0.25) a stack
+  of four boxes stands indefinitely. At β near 1 a box barely holds its
+  proportions and the upper boxes slide off within seconds. Everything comes to
+  rest and no energy is made.
+- **Cost.** Contact work grows with how many surfaces are near each other: about
+  0.2 ms per frame for the default scene, 1.3 ms for a resting pile of 18, 3.5 ms
+  for 45 bodies, more while a pile is being dragged violently.
 
 ## Layout
 
 ```
 src/core/       SoftBody, World (the XPBD loop), ShapeMatcher, AreaConstraint,
                 ParticlePool, constraints/ (framework + DistanceSet)
-src/collision/  BroadPhase, NarrowPhase, ContactSolver
+src/collision/  Proximity (point/segment, continuous test), ContactSolver, Validate
 src/geom/       triangulation, shape builders
 src/render/     three.js renderer, debug overlays
 src/ui/         control panel

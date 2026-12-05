@@ -20,6 +20,12 @@ export class ParticlePool {
   x = new Float64Array(0)
   /** positions at the start of the current substep */
   prev = new Float64Array(0)
+  /**
+   * positions at the end of the last step — the last state the world checked
+   * for overlap. Anything that differs from it at the start of a step was
+   * changed from outside and has to be checked before it is trusted.
+   */
+  safe = new Float64Array(0)
   v = new Float64Array(0)
   mass = new Float64Array(0)
   invMass = new Float64Array(0)
@@ -52,18 +58,21 @@ export class ParticlePool {
     const live = this.count
     const x = new Float64Array(cap * 2)
     const prev = new Float64Array(cap * 2)
+    const safe = new Float64Array(cap * 2)
     const v = new Float64Array(cap * 2)
     const mass = new Float64Array(cap)
     const invMass = new Float64Array(cap)
 
     x.set(this.x.subarray(0, live * 2))
     prev.set(this.prev.subarray(0, live * 2))
+    safe.set(this.safe.subarray(0, live * 2))
     v.set(this.v.subarray(0, live * 2))
     mass.set(this.mass.subarray(0, live))
     invMass.set(this.invMass.subarray(0, live))
 
     this.x = x
     this.prev = prev
+    this.safe = safe
     this.v = v
     this.mass = mass
     this.invMass = invMass

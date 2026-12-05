@@ -150,8 +150,8 @@
   <a href="#area">4 · Area constraint</a>
   <a href="#collision">5 · Collision</a>
   <a href="#concavity" class="sub">The concavity problem</a>
-  <a href="#broad" class="sub">Broad phase</a>
-  <a href="#narrow" class="sub">Narrow phase</a>
+  <a href="#broad" class="sub">Contacts before contact</a>
+  <a href="#narrow" class="sub">The continuous check</a>
   <a href="#selfcol" class="sub">Self collision</a>
   <a href="#contacts">6 · Contacts</a>
   <a href="#friction" class="sub">Friction &amp; restitution</a>
@@ -302,12 +302,12 @@
 </div>
 
 <figure>
-<svg viewBox="0 0 800 240" role="img" aria-label="One frame: broad phase once, then several substeps of predict, narrow phase, solve, and velocity update">
+<svg viewBox="0 0 800 240" role="img" aria-label="One frame: outside changes are checked once, then several substeps of predict, solve, check, and velocity update">
   <rect x="8" y="46" width="784" height="150" rx="10" fill="none" stroke="#e4e1d9" stroke-width="1.5"/>
   <text class="panel-t" x="24" y="36">one frame  ·  1/60 s</text>
 
   <rect x="26" y="96" width="112" height="52" rx="8" fill="#34708f" fill-opacity="0.10" stroke="#34708f" stroke-width="1.6"/>
-  <text class="lbl-k" x="82" y="118" text-anchor="middle">broad phase</text>
+  <text class="lbl-k" x="82" y="118" text-anchor="middle">check edits</text>
   <text class="lbl-s" x="82" y="134" text-anchor="middle">once</text>
 
   <path d="M146,122 L172,122" stroke="#8f8f86" stroke-width="1.5" marker-end="url(#ah-g2)"/>
@@ -322,14 +322,14 @@
   <path d="M306,124 L326,124" stroke="#8f8f86" stroke-width="1.4" marker-end="url(#ah-g2)"/>
 
   <rect x="332" y="100" width="112" height="48" rx="7" fill="#fff" stroke="#e4e1d9" stroke-width="1.4"/>
-  <text class="lbl" x="388" y="120" text-anchor="middle">narrow phase</text>
-  <text class="lbl-s" x="388" y="136" text-anchor="middle">find contacts</text>
+  <text class="lbl" x="388" y="120" text-anchor="middle">solve</text>
+  <text class="lbl-s" x="388" y="136" text-anchor="middle">shape · area · contacts</text>
 
   <path d="M450,124 L470,124" stroke="#8f8f86" stroke-width="1.4" marker-end="url(#ah-g2)"/>
 
   <rect x="476" y="100" width="140" height="48" rx="7" fill="#34708f" fill-opacity="0.10" stroke="#34708f" stroke-width="1.6"/>
-  <text class="lbl-k" x="546" y="120" text-anchor="middle">solve constraints</text>
-  <text class="lbl-s" x="546" y="136" text-anchor="middle">shape · area · contacts</text>
+  <text class="lbl-k" x="546" y="120" text-anchor="middle">continuous check</text>
+  <text class="lbl-s" x="546" y="136" text-anchor="middle">fix, or cut back</text>
 
   <path d="M622,124 L642,124" stroke="#8f8f86" stroke-width="1.4" marker-end="url(#ah-g2)"/>
 
@@ -337,8 +337,8 @@
   <text class="lbl" x="704" y="120" text-anchor="middle">velocities</text>
   <text class="lbl-m" x="704" y="136" text-anchor="middle">v = Δx / h</text>
 
-  <text class="lbl-s" x="82" y="214">reused by every substep</text>
-  <text class="lbl-s" x="546" y="214" text-anchor="middle">positions move here — everything else follows</text>
+  <text class="lbl-s" x="82" y="214" text-anchor="middle">spawns, teleports</text>
+  <text class="lbl-s" x="546" y="214" text-anchor="middle">every substep ends in a state proven free of overlap</text>
 
   <defs>
     <marker id="ah-g2" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
@@ -346,7 +346,7 @@
     </marker>
   </defs>
 </svg>
-<figcaption><b>One frame.</b> The expensive pair-finding happens once; the cheap, accuracy-critical work happens eight times. Velocity is never integrated directly — it is read back from how far each point actually moved.</figcaption>
+<figcaption><b>One frame.</b> Anything changed from outside the step is checked first. Then eight substeps, each of which solves, verifies the result against a continuous test, and only then reads velocity back from how far each point actually moved.</figcaption>
 </figure>
 
 <div class="col">
@@ -609,6 +609,12 @@ xᵢ −= λ · wᵢ · ∇ᵢ</pre>
 
 <p>The same machinery gives a free bonus. Ask for an area <em>larger</em> than rest and the body inflates like a balloon, pressing outward against everything it touches. That is the <code>pressure</code> multiplier — the same constraint, aimed at a different target.</p>
 
+<div class="callout gotcha">
+  <span class="tag">Pressure has to be eased in</span>
+  <p>A body is created at its rest area. Ask it to be 8% larger and the constraint obliges within a substep or two — and that jump, divided by the substep, is a velocity. Worse, with a high β a body barely resists changing its proportions, so extra pressure does not just scale it, it <em>reshapes</em> it: a 2.2 × 1.2 box at 1.08× settles nearer 2.0 × 1.65. Done in a tenth of a second, the box throws itself off the floor, and a stack of four launches its top box three units into the air.</p>
+  <p>So each body carries its own current pressure, which follows the setting at a limited rate. The new shape arrives over most of a second and the body simply settles into it.</p>
+</div>
+
 <!-- ==================== 5 ==================== -->
 <h2 id="collision"><span class="num">05</span>Collision</h2>
 
@@ -617,248 +623,150 @@ xᵢ −= λ · wᵢ · ∇ᵢ</pre>
 <p>Collision detection between convex shapes is a solved, fast, well-understood problem. Unfortunately, a soft body is not a convex shape — or rather, it is only convex until something lands on it.</p>
 
 <p>This is the trap: you define a body as a nice convex polygon, so you reach for the standard convex algorithm. Then the body deforms into a horseshoe, and that algorithm starts reporting solid ground in the middle of the gap.</p>
+
+<p>The way out is to stop asking about <em>shapes</em> at all. A body's outline is a closed loop of particles joined by edges, and in two dimensions every collision between two outlines begins the same way: <strong>a particle of one touches an edge of the other</strong>. Two edges cannot start to cross without an endpoint passing through first. So the whole collision system needs exactly one primitive — a point against a line segment — and it does not care whether the outline it belongs to is convex, concave, or folded into a horseshoe.</p>
+
+<div class="callout">
+  <span class="tag">The decision that shapes the whole collision system</span>
+  <p>An earlier version tested the triangles of each body's fixed triangulation against each other and pushed overlapping ones apart. It worked, mostly. But "find an overlap, then push out of it" has two problems that no amount of tuning removes: a fast body can be on one side of a thin one at the start of a step and on the other at the end, with no overlap ever seen; and once a particle is deep inside something, the nearest way out is often the wrong way.</p>
+  <p>The system described here never has to answer "which way is out", because it never lets anything in.</p>
+</div>
+
+<h3 id="broad">Contacts before contact</h3>
+
+<p>Each substep, after the solver's first pass has shown where every body is heading, a <strong>contact</strong> is created for every particle and edge that could come within reach of each other before the substep ends. Most of these never do anything: a contact says "keep this particle at least a margin away from that edge", and while the pair is further apart than that it is simply inactive.</p>
+
+<p>This is the opposite of the usual order. Nothing is detected after the fact. An approaching pair already has a contact waiting for it, and the contact stops the approach a small distance short — the <strong>contact margin</strong>, about a pixel on screen — instead of repairing an overlap afterwards.</p>
+
+<p>"Could come within reach" has a precise meaning. A particle starts the substep at one position and the first solver pass moves it to another; it is then allowed to end up no further from that path than a fixed budget. So its entire motion lies inside a known box, and so does each edge's. Pairs whose boxes are further apart than the margin are skipped; everything else gets a contact.</p>
+
+<div class="callout hint">
+  <span class="tag">Boxes that follow the motion</span>
+  <p>The obvious box is a disc around the starting point, as wide as the particle might travel. For a body being dragged half a unit per substep, that disc is a unit across and pairs the body with half the scene — several thousand contacts where a few dozen matter.</p>
+  <p>A box around the <em>path</em> is a thin lane instead. And for pairs inside one body, the path is taken relative to the body's own average motion: a body flying across the world is not moving relative to itself.</p>
+</div>
+
+<h3 id="narrow">The check that makes it a guarantee</h3>
+
+<p>Contacts are solved iteratively, alongside everything else, and an iterative solver can always fail to converge. A particle squeezed between two edges cannot keep its margin from both. So the solver's result is not trusted. It is <strong>checked</strong>.</p>
+
+<p>For every pair in the contact list, a continuous test looks at the whole straight-line motion from the start of the substep to where the solver left things, and answers one question: how far along that motion can the pair go before the gap between them could drop below a floor? The floor is a second, smaller distance — a tenth of the margin — and it is the number that is never violated.</p>
 </div>
 
 <figure>
-<svg viewBox="0 0 780 250" role="img" aria-label="Whole-polygon convex tests fail on a deformed concave body, but its fixed triangulation stays valid">
-  <text class="panel-t" x="20" y="24">whole-polygon convex test</text>
-  <path d="M60,52 C160,52 210,96 210,130 C210,164 160,208 60,208 C110,180 130,158 130,130 C130,102 110,80 60,52 Z"
-        fill="#8f8f86" fill-opacity="0.10" stroke="#8f8f86" stroke-width="1.8" stroke-linejoin="round"/>
-  <path d="M60,52 C160,52 210,96 210,130 C210,164 160,208 60,208 Z"
-        fill="#b2563f" fill-opacity="0.13" stroke="#b2563f" stroke-width="1.8" stroke-dasharray="5 4" stroke-linejoin="round"/>
-  <circle cx="112" cy="130" r="6" fill="#b2563f"/>
-  <text class="lbl-c" x="128" y="126">reported solid</text>
-  <text class="lbl-s" x="128" y="143">…but it is empty space</text>
-  <text class="lbl-c" x="135" y="238" text-anchor="middle">the test assumes convex — the body is not</text>
+<svg viewBox="0 0 780 250" role="img" aria-label="A discrete test sees a legal start and a legal end; the continuous test sees the crossing in between">
+  <text class="panel-t" x="20" y="24">what a discrete test sees</text>
+  <line x1="40" y1="130" x2="330" y2="130" stroke="#34708f" stroke-width="2.4"/>
+  <circle cx="120" cy="70" r="6" fill="#8f8f86"/>
+  <circle cx="250" cy="196" r="6" fill="#b2563f"/>
+  <text class="lbl-c" x="134" y="66">start: clear of the edge</text>
+  <text class="lbl-c" x="264" y="200">end: clear of the edge</text>
+  <text class="lbl-s" x="185" y="238" text-anchor="middle">both states look fine — the particle has gone straight through</text>
 
   <line x1="400" y1="34" x2="400" y2="238" stroke="#e4e1d9" stroke-width="1"/>
 
-  <text class="panel-t" x="440" y="24">its fixed triangulation</text>
-  <path d="M480,52 C580,52 630,96 630,130 C630,164 580,208 480,208 C530,180 550,158 550,130 C550,102 530,80 480,52 Z"
-        fill="#34708f" fill-opacity="0.08" stroke="#34708f" stroke-width="1.8" stroke-linejoin="round"/>
-  <g stroke="#34708f" stroke-width="1" stroke-opacity="0.5" fill="none">
-    <!-- rungs across the crescent -->
-    <path d="M545,62 L520,80  M600,90 L543,103  M630,130 L550,130  M600,170 L543,157  M545,198 L520,180"/>
-    <!-- one diagonal per quad, giving a clean triangle strip -->
-    <path d="M480,52 L520,80  M545,62 L543,103  M600,90 L550,130  M630,130 L543,157  M600,170 L520,180  M545,198 L480,208"/>
-  </g>
-  <text class="lbl-k" x="555" y="238" text-anchor="middle">every triangle is convex, however far it bends</text>
+  <text class="panel-t" x="440" y="24">what the continuous test sees</text>
+  <line x1="450" y1="130" x2="740" y2="130" stroke="#34708f" stroke-width="2.4"/>
+  <line x1="450" y1="116" x2="740" y2="116" stroke="#34708f" stroke-width="1" stroke-dasharray="4 4" stroke-opacity="0.7"/>
+  <line x1="530" y1="70" x2="660" y2="196" stroke="#8f8f86" stroke-width="1.4" stroke-dasharray="5 4"/>
+  <circle cx="530" cy="70" r="6" fill="#8f8f86"/>
+  <circle cx="577" cy="116" r="6" fill="#34708f"/>
+  <circle cx="660" cy="196" r="6" fill="#b2563f" fill-opacity="0.35"/>
+  <text class="lbl-k" x="591" y="106">safe up to here</text>
+  <text class="lbl-s" x="748" y="112" text-anchor="end">the floor</text>
+  <text class="lbl-s" x="595" y="238" text-anchor="middle">the motion is cut back to the part that is proven safe</text>
 </svg>
-<figcaption><b>The decision that shapes the whole collision system.</b> Rather than testing the polygon, test its triangles. The triangulation is computed once from the rest shape and never changes, so it stays a valid cover of the body no matter how it deforms — and a triangle cannot become concave.</figcaption>
+<figcaption><b>Why the motion is tested, not the result.</b> A particle that crosses an edge within a single substep is legal at both ends. Only a test over the path between them can see it, and that test also says exactly how much of the path is usable.</figcaption>
 </figure>
 
 <div class="col">
-<div class="callout">
-  <span class="tag">Why not re-decompose each frame</span>
-  <p>The alternative is to split the deformed body into convex pieces every frame. It is expensive, and worse, the split <em>changes</em> from frame to frame — so contacts appear and vanish as the decomposition flips between equally valid alternatives, and the body visibly pops. A triangulation fixed once has no such freedom.</p>
-</div>
-
-<h3 id="broad">Broad phase — narrowing the field</h3>
-
-<p>Testing every triangle against every other triangle is quadratic and hopeless. The broad phase's only job is to cheaply discard the overwhelming majority of pairs that obviously cannot touch, and hand a short candidate list to the expensive test.</p>
-
-<p>It works in two tiers. First, each body gets a bounding box; if two boxes are apart, none of their triangles can possibly meet. Second, surviving triangles are dropped into a <strong>uniform grid</strong> — a hash table keyed by cell coordinate. Two triangles are only considered if they land in a common cell.</p>
-</div>
-
-<figure>
-<svg viewBox="0 0 780 260" role="img" aria-label="Triangles hashed into a uniform grid; only those sharing a cell become candidate pairs">
-  <g stroke="#e4e1d9" stroke-width="1">
-    <line x1="60" y1="40" x2="60" y2="220"/><line x1="120" y1="40" x2="120" y2="220"/>
-    <line x1="180" y1="40" x2="180" y2="220"/><line x1="240" y1="40" x2="240" y2="220"/>
-    <line x1="300" y1="40" x2="300" y2="220"/><line x1="360" y1="40" x2="360" y2="220"/>
-    <line x1="420" y1="40" x2="420" y2="220"/>
-    <line x1="60" y1="40" x2="420" y2="40"/><line x1="60" y1="100" x2="420" y2="100"/>
-    <line x1="60" y1="160" x2="420" y2="160"/><line x1="60" y1="220" x2="420" y2="220"/>
-  </g>
-  <rect x="180" y="100" width="60" height="60" fill="#b8813a" fill-opacity="0.14"/>
-
-  <polygon points="96,66 152,74 108,124" fill="none" stroke="#8f8f86" stroke-width="1.6"/>
-  <polygon points="330,178 392,186 344,212" fill="none" stroke="#8f8f86" stroke-width="1.6"/>
-  <polygon points="196,112 250,120 204,152" fill="none" stroke="#34708f" stroke-width="1.8"/>
-  <polygon points="214,126 268,136 222,166" fill="none" stroke="#34708f" stroke-width="1.8"/>
-  <rect x="196" y="112" width="72" height="54" fill="none" stroke="#34708f" stroke-width="1" stroke-dasharray="4 3" stroke-opacity="0.7"/>
-
-  <text class="lbl-a" x="210" y="92" text-anchor="middle">shared cell</text>
-  <path d="M270,140 L330,124" stroke="#34708f" stroke-width="1.5" marker-end="url(#ah-b)"/>
-  <text class="lbl-k" x="340" y="120">candidate pair</text>
-  <text class="lbl-s" x="340" y="138">→ send to the exact test</text>
-  <text class="lbl-s" x="96" y="148">no shared cell</text>
-  <text class="lbl-s" x="96" y="165">→ never tested</text>
-
-  <text class="lbl-s" x="480" y="66">cell ≈ one triangle wide</text>
-  <text class="lbl-s" x="480" y="88">too small → one triangle spans many cells</text>
-  <text class="lbl-s" x="480" y="110">too large → every cell is crowded again</text>
-  <text class="lbl-s" x="480" y="150">boxes are inflated slightly, so the</text>
-  <text class="lbl-s" x="480" y="172">candidate list stays valid for every</text>
-  <text class="lbl-s" x="480" y="194">substep and is built only once per frame</text>
-
-  <defs>
-    <marker id="ah-b" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
-      <path d="M0,0 L7,3.5 L0,7 z" fill="#34708f"/>
-    </marker>
-  </defs>
-</svg>
-<figcaption><b>The grid turns a quadratic problem into a nearly linear one.</b> Cell size is chosen to match average triangle size — the setting that keeps both the number of cells per triangle and the number of triangles per cell small.</figcaption>
-</figure>
-
-<div class="col">
-<div class="callout hint">
-  <span class="tag">Practical detail</span>
-  <p>The broad phase runs <strong>once per frame</strong>, not once per substep, using slightly enlarged boxes. The enlargement covers the small amount of movement that happens across the frame's substeps, so one candidate list serves all eight — turning the most expensive stage into a fraction of its naive cost.</p>
-</div>
-
-<div class="callout gotcha">
-  <span class="tag">A failure worth guarding</span>
-  <p>Grid insertion cost is proportional to the <em>number of cells a box covers</em>. If anything ever stretches a triangle across the world — a bad parameter, a diverging body — that single triangle tries to insert itself into millions of cells and exhausts memory before any physics goes wrong.</p>
-  <p>Cap the cells one item may occupy. Anything over the cap skips the grid and is compared against everything directly: correct, and linear only for the rare item that got there.</p>
-</div>
-
-<h3 id="narrow">Narrow phase — the exact test</h3>
-
-<p>Candidate pairs get the real test, which for two convex shapes is the <strong>separating axis theorem</strong>. Its statement is pleasingly simple: two convex shapes are apart if and only if there exists some direction along which their shadows do not overlap. Find such a direction and you are done — they cannot be touching. For polygons you only need to try the directions perpendicular to their edges, so for two triangles that is at most six.</p>
-</div>
-
-<figure>
-<svg viewBox="0 0 780 250" role="img" aria-label="Separating axis: shadows of the two triangles onto an edge normal leave a gap">
-  <polygon points="90,60 178,86 108,146" fill="#34708f" fill-opacity="0.10" stroke="#34708f" stroke-width="1.8" stroke-linejoin="round"/>
-  <polygon points="250,96 340,120 268,180" fill="#34708f" fill-opacity="0.10" stroke="#34708f" stroke-width="1.8" stroke-linejoin="round"/>
-  <text class="lbl-s" x="120" y="46">A</text>
-  <text class="lbl-s" x="288" y="84">B</text>
-
-  <line x1="90" y1="60" x2="178" y2="86" stroke="#b8813a" stroke-width="2.6"/>
-  <text class="lbl-a" x="126" y="74" text-anchor="middle" transform="rotate(16 126 74)">edge</text>
-  <line x1="140" y1="120" x2="176" y2="98" stroke="#b8813a" stroke-width="1.6" marker-end="url(#ah-a2)"/>
-  <text class="lbl-a" x="186" y="118">its normal = the axis</text>
-
-  <line x1="60" y1="216" x2="420" y2="216" stroke="#8f8f86" stroke-width="1.2"/>
-  <line x1="92" y1="208" x2="196" y2="208" stroke="#34708f" stroke-width="5" stroke-linecap="round"/>
-  <line x1="244" y1="208" x2="368" y2="208" stroke="#34708f" stroke-width="5" stroke-linecap="round"/>
-  <g stroke="#e4e1d9" stroke-width="1" stroke-dasharray="3 3">
-    <line x1="92" y1="150" x2="92" y2="208"/><line x1="196" y1="120" x2="196" y2="208"/>
-    <line x1="244" y1="150" x2="244" y2="208"/><line x1="368" y1="140" x2="368" y2="208"/>
-  </g>
-  <line x1="196" y1="232" x2="244" y2="232" stroke="#b2563f" stroke-width="2"/>
-  <text class="lbl-c" x="220" y="250" text-anchor="middle">gap</text>
-  <text class="lbl-s" x="140" y="196" text-anchor="middle">shadow of A</text>
-  <text class="lbl-s" x="306" y="196" text-anchor="middle">shadow of B</text>
-
-  <text class="lbl" x="470" y="70">One axis with a gap is proof.</text>
-  <text class="lbl-s" x="470" y="96">If any of the six edge normals separates</text>
-  <text class="lbl-s" x="470" y="116">the shadows, the triangles cannot touch —</text>
-  <text class="lbl-s" x="470" y="136">stop immediately, no further work.</text>
-  <text class="lbl-s" x="470" y="170">If all six overlap, they do intersect, and</text>
-  <text class="lbl-s" x="470" y="190">the axis with the <tspan font-style="italic">smallest</tspan> overlap gives the</text>
-  <text class="lbl-s" x="470" y="210">shortest way to push them apart.</text>
-
-  <defs>
-    <marker id="ah-a2" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
-      <path d="M0,0 L7,3.5 L0,7 z" fill="#b8813a"/>
-    </marker>
-  </defs>
-</svg>
-<figcaption><b>Separating axis theorem.</b> The test is cheap because it fails fast: most candidate pairs are rejected on the first or second axis, and a rejection needs nothing but a few dot products.</figcaption>
-</figure>
-
-<div class="col">
-<p>SAT tells you <em>that</em> two triangles overlap, but a physics solver needs more than a yes: it needs to know which particles to move and by how much. So once a pair is confirmed, contacts are generated by a second, more specific test — <strong>is any vertex of one triangle inside the other?</strong></p>
+<p>The test itself has no equation to solve. Stand on the particle and watch the edge move. Take the direction <code>n</code> from the closest point on the edge toward the particle. Every point on the edge is at least as far away as its distance <em>measured along n</em>, and along a straight edge that measure is smallest at one of the two endpoints. Both endpoints move in straight lines, so both measures change at a constant rate — which gives a time until which the gap provably stays above the floor. Step there, take a fresh <code>n</code>, repeat.</p>
 
 <div class="algo">
-  <div class="head">narrow phase, per candidate pair</div>
-<pre><span class="k">if</span> not triTriSAT(A, B): <span class="k">return</span>          <span class="c">// cheap reject, ≤ 6 axes</span>
+  <div class="head">conservative advancement — how much of this motion is safe?</div>
+<pre>t = 0
+<span class="k">loop</span>:
+    a, b = edge endpoints at time t, relative to the particle
+    q    = closest point on segment (a, b) to the particle
+    n    = unit vector from q toward the particle
 
-hit = <span class="k">false</span>
-<span class="k">for</span> each vertex v <span class="k">of</span> A:
-    <span class="k">if</span> v inside B: emitContact(v, B); hit = <span class="k">true</span>
-<span class="k">for</span> each vertex v <span class="k">of</span> B:
-    <span class="k">if</span> v inside A: emitContact(v, A); hit = <span class="k">true</span>
+    <span class="c">// distance along n, to each endpoint: both are ≥ the true gap</span>
+    offA = −a · n        offB = −b · n
+    <span class="c">// how fast each is shrinking</span>
+    rateA = ȧ · n        rateB = ḃ · n
 
-<span class="k">if</span> not hit:
-    <span class="c">// they cross without either holding a vertex of the other —</span>
-    <span class="c">// rare, but real. Fall back to the SAT push-apart vector.</span>
-    emitContactFromMTV(A, B)</pre>
+    step = min over endpoints with rate &gt; 0 of (off − floor) / rate
+    <span class="k">if</span> t + step ≥ 1: <span class="k">return</span> 1           <span class="c">// the whole motion is safe</span>
+    <span class="k">if</span> step ≈ 0:      <span class="k">return</span> t           <span class="c">// safe up to here, no further</span>
+    t += step</pre>
 </div>
 
-<p>When a vertex <em>is</em> inside, resolving it means choosing a way out. The engine takes the shortest one: find the nearest edge of the containing triangle and push perpendicular to it. The reaction has to go somewhere, and it is shared between that edge's two endpoints in proportion to how close the exit point is to each — <strong>barycentric weights</strong>.</p>
+<div class="callout hint">
+  <span class="tag">Why the direction matters</span>
+  <p>The simpler bound — "the gap closes no faster than the endpoints move" — is also correct, and useless for bodies in contact: two surfaces sliding past each other move a great deal and approach not at all, and that bound flags every one of them as an impact. Measuring along <code>n</code> proves sliding and separating motion safe in a single step, so resting contact costs nothing.</p>
+  <p>The simple bound still earns its keep as a shortcut: a pair that starts further above the floor than either endpoint travels is safe without looking at any geometry. Nearly every pair in the list exits there.</p>
 </div>
 
-<figure>
-<svg viewBox="0 0 780 240" role="img" aria-label="A particle inside a triangle is pushed out through the nearest edge, sharing the reaction with that edge's endpoints">
-  <polygon points="120,190 380,190 250,52" fill="#34708f" fill-opacity="0.07" stroke="#34708f" stroke-width="1.8" stroke-linejoin="round"/>
-  <circle cx="230" cy="162" r="6.5" fill="#b2563f"/>
-  <text class="lbl-c" x="230" y="146" text-anchor="middle">particle, inside</text>
+<p>When a pair fails, the solver gets another chance. The contact is switched to a <strong>hard</strong> form — two fixed half-plane constraints, one per endpoint, along the direction <code>n</code> had at the start of the substep. That is not an arbitrary choice: it is precisely the condition under which the test above passes on its first step. Hard contacts are solved last, because they have no slack left, while the ordinary contact they compete with is only defending its margin.</p>
 
-  <line x1="230" y1="162" x2="230" y2="190" stroke="#e4e1d9" stroke-width="1.4" stroke-dasharray="3 3"/>
-  <line x1="230" y1="162" x2="230" y2="126" stroke="#b8813a" stroke-width="2.2" marker-end="url(#ah-a3)"/>
-  <text class="lbl-a" x="242" y="112">push out, shortest way</text>
-  <circle cx="230" cy="190" r="5" fill="#b8813a"/>
-  <text class="lbl-a" x="230" y="212" text-anchor="middle">exit point on the nearest edge</text>
+<p>Whatever still fails after that is not negotiated with. The particles of the failing pair have their motion for this substep <strong>cut back</strong> to the fraction that was proven safe. That changes how they move relative to their other neighbours, so the list is tested again, and again, until a full pass comes back clean. Cuts only ever shorten a motion, and a few rounds in, a failing pair is simply put back where it started — three particles that have not moved cannot fail. So the loop always ends, and it always ends with every pair proven safe.</p>
 
-  <g fill="#34708f">
-    <circle cx="120" cy="190" r="5.5"/><circle cx="380" cy="190" r="5.5"/><circle cx="250" cy="52" r="5.5"/>
-  </g>
-  <g stroke="#34708f" stroke-width="1.8" marker-end="url(#ah-b3)">
-    <line x1="120" y1="190" x2="120" y2="216"/>
-    <line x1="380" y1="190" x2="380" y2="206"/>
-  </g>
-  <text class="lbl-m" x="112" y="236" text-anchor="middle">w₀ = 0.58</text>
-  <text class="lbl-m" x="386" y="226" text-anchor="middle">w₁ = 0.42</text>
-  <text class="lbl-m" x="266" y="46">w₂ = 0</text>
+<div class="callout">
+  <span class="tag">What failing to converge costs</span>
+  <p>In most solvers, a contact that does not converge leaves an overlap, and the overlap is then repaired over the following frames — visibly. Here it costs a little momentum instead: a few particles move less this substep than the solver wanted. Only the particles actually in trouble are held; the rest of the body carries on.</p>
+  <p>It is rare. A calm pile never triggers it. A pile being thrashed about by the mouse triggers it in one or two substeps in a hundred.</p>
+</div>
 
-  <text class="lbl" x="470" y="82">Why weights?</text>
-  <text class="lbl-s" x="470" y="108">The triangle is not a solid object — it is</text>
-  <text class="lbl-s" x="470" y="128">three particles. Pushing the intruder out</text>
-  <text class="lbl-s" x="470" y="148">must push those particles back, split by</text>
-  <text class="lbl-s" x="470" y="168">how much each one "owns" the exit point.</text>
-  <text class="lbl-s" x="470" y="196">The far vertex owns none of it, so it feels</text>
-  <text class="lbl-s" x="470" y="216">nothing. Momentum stays balanced.</text>
-
-  <defs>
-    <marker id="ah-a3" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0,0 L7,3.5 L0,7 z" fill="#b8813a"/></marker>
-    <marker id="ah-b3" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0,0 L7,3.5 L0,7 z" fill="#34708f"/></marker>
-  </defs>
-</svg>
-<figcaption><b>Contacts are expressed entirely in terms of particles.</b> A contact stores one intruding particle, three triangle particles, and the weights that tie them together — everything the solver needs to move mass around correctly.</figcaption>
-</figure>
-
-<div class="col">
 <h3 id="selfcol">Self collision, almost for free</h3>
 
-<p>Because collision operates on triangles rather than bodies, a body colliding with <em>itself</em> needs no new machinery. Fold a body over and its own triangles will be paired by the grid like any other. The only addition is one exclusion rule: <strong>triangles that share a vertex are skipped</strong>, since neighbours in the mesh permanently touch at that shared corner and would otherwise report a contact every single frame.</p>
+<p>A body colliding with <em>itself</em> needs no new machinery: its particles are tested against its own outline edges, skipping the two edges each particle is an endpoint of. The same continuous test then guarantees that an outline can never pass through itself, which means a body cannot fold inside out either.</p>
+
+<p>One adjustment is needed. Parts of an outline can sit closer together in the rest shape than the contact margin — the notch between two legs, the corner of a foot. A self contact therefore never asks for more than half the gap the pair was built with, so the rest shape never touches itself.</p>
+
+<div class="callout gotcha">
+  <span class="tag">Things that happen outside the step</span>
+  <p>The guarantee covers what the step produces. It says nothing about a body that was just added, teleported back to its rest shape, or had its particles written directly — and a body dropped on top of another is an overlap before the solver has run at all.</p>
+  <p>So at the start of every step, any position that differs from the last checked state is examined. If the new state is clear of everything, it is accepted. If not, the change is treated as a <em>motion</em> from the last checked state and put through the same continuous test, which keeps the part of it that is safe. A body with no checked state yet starts as a tiny copy of itself at the nearest free point and grows from there, pushing its neighbours aside as it goes.</p>
+</div>
 
 <!-- ==================== 6 ==================== -->
 <h2 id="contacts"><span class="num">06</span>Resolving contacts</h2>
 
-<p>Resolution happens in two passes with different jobs. The <strong>position pass</strong> makes the overlap go away. The <strong>velocity pass</strong> decides what the collision felt like — bouncy, sticky, slippery.</p>
+<p>Resolution happens in two passes with different jobs. The <strong>position pass</strong> keeps the pair apart. The <strong>velocity pass</strong> decides what the collision felt like — bouncy, sticky, slippery.</p>
 
-<p>The position pass is a projection. Each contact knows how deep it is; that depth is removed by moving the intruder one way and the triangle's three particles the other, divided in proportion to how easy each is to move. A heavy particle barely budges, a light one moves a lot, and a pinned particle — infinite mass — does not move at all.</p>
+<p>The position pass is a projection. If the particle is closer to the edge than the margin, the shortfall is removed by moving the particle one way and the edge's two endpoints the other, divided in proportion to how easy each is to move. A heavy particle barely budges, a light one moves a lot, and a pinned particle — infinite mass — does not move at all.</p>
 
 <div class="algo">
   <div class="head">position-level contact projection</div>
-<pre><span class="c">// how easily each side can move</span>
-wₐ = invMass[particle]
-w_b = w₀²·invMass[t₀] + w₁²·invMass[t₁] + w₂²·invMass[t₂]
+<pre><span class="c">// where on the edge, and which way to push — re-measured every sweep</span>
+t = clamp( (p − a)·(b − a) / |b − a|², 0, 1 )
 
-<span class="c">// separation is re-measured every iteration, not cached</span>
-sep = (particle − anchorOnTriangle) · n
-<span class="k">if</span> sep ≥ 0: <span class="k">return</span>                     <span class="c">// no longer overlapping</span>
+<span class="k">if</span> 0 &lt; t &lt; 1:                          <span class="c">// squarely over the edge</span>
+    dist = side · cross(b − a, p − a) / |b − a|     <span class="c">// SIGNED</span>
+    n    = side · perpendicular(b − a)
+<span class="k">else</span>:                                  <span class="c">// beyond an endpoint</span>
+    dist = |p − endpoint|
+    n    = (p − endpoint) / dist
 
-λ = −sep / (wₐ + w_b)
+<span class="k">if</span> dist ≥ margin: <span class="k">return</span>
 
-particle += n · λ · wₐ
-t₀       −= n · λ · w₀ · invMass[t₀]
-t₁       −= n · λ · w₁ · invMass[t₁]
-t₂       −= n · λ · w₂ · invMass[t₂]</pre>
+w = invMass[p] + (1−t)²·invMass[a] + t²·invMass[b]
+λ = (margin − dist) / w
+
+p += n · λ · invMass[p]
+a −= n · λ · (1−t) · invMass[a]
+b −= n · λ · t · invMass[b]</pre>
+</div>
+
+<div class="callout hint">
+  <span class="tag">Why the distance is signed</span>
+  <p><code>side</code> records which side of the edge the particle was on at the start of the substep — a state known to be free of overlap. Within one solver iteration, shape matching or a joint can shove a particle clean across an edge before the contact gets its turn. With a signed distance, that reads as a large violation and the particle is pulled back to the side it came from. With a plain distance it would read as "comfortably clear" and be left there.</p>
 </div>
 
 <div class="callout">
   <span class="tag">Order is a design decision</span>
   <p>Constraints are solved one after another, so <strong>the last one solved wins</strong>. Contacts are deliberately solved after shape matching, and walls after everything.</p>
-  <p>The result is a clear priority: a body may end a frame off its goal shape, but it will never end one inside the floor. Visually, being slightly the wrong shape is invisible; being inside the floor is the only thing anyone notices.</p>
-</div>
-
-<div class="callout hint">
-  <span class="tag">Why re-measure separation each iteration</span>
-  <p>It is tempting to record the penetration depth when the contact is created and reuse it. Don't — by the time it is solved, other constraints have moved both bodies, and the stored number describes a configuration that no longer exists. Re-measuring against the frozen contact normal costs a couple of dot products and is what lets many contacts converge together.</p>
+  <p>The result is a clear priority: a body may end a frame off its goal shape, but never inside the floor or its neighbour. Visually, being slightly the wrong shape is invisible; being inside something is the only thing anyone notices.</p>
 </div>
 
 <h3 id="friction">Restitution and friction</h3>
@@ -868,6 +776,12 @@ t₂       −= n · λ · w₂ · invMass[t₂]</pre>
 <p><strong>Restitution</strong> reflects the normal part: a body arriving at some speed leaves at a fraction of it. Crucially, this uses the approach speed recorded <em>before</em> the position solve, because by the time positions are fixed the approach has already been erased.</p>
 
 <p><strong>Friction</strong> opposes the sliding part, but only up to a limit — the Coulomb model, where the available friction is proportional to how hard the surfaces are pressed together. Here the "how hard" comes from the total positional correction the contact applied.</p>
+
+<div class="callout gotcha">
+  <span class="tag">A push is not a velocity</span>
+  <p>Velocity is derived as <code>Δx / h</code>. So when a contact pushes a pair apart, the distance it pushed shows up as separation speed that was never in the system — and in a stack, those phantom speeds add up and the pile throws itself into the air.</p>
+  <p>The velocity pass takes back exactly that much: if a contact that pushed is separating faster than restitution allows, the excess is removed, up to the speed the push itself accounts for. A pair pulled apart by something else keeps what it earned.</p>
+</div>
 
 <div class="callout gotcha">
   <span class="tag">Resting jitter</span>
@@ -973,30 +887,34 @@ t₂       −= n · λ · w₂ · invMass[t₂]</pre>
 
 <h2 id="robust"><span class="num">08</span>Robustness</h2>
 
-<p>The method is unconditionally stable in the sense that shape matching cannot blow up on its own. Contacts are a different matter, and a handful of guards keep bad situations merely wrong rather than catastrophic.</p>
+<p>Two things are promised and both are meant literally: <strong>nothing overlaps</strong>, and <strong>nothing blows up</strong>. Neither is left to tuning. Each is a property of how the step is built.</p>
 
-<p><strong>Cap how far one contact may move a particle.</strong> Pushing out through the nearest edge is the right answer for a shallow overlap and can be exactly the wrong answer for a deep one — the nearest way out may lead further into the body. Uncapped, one bad contact teleports a particle, and since velocity is <code>Δx / h</code>, a teleport becomes an enormous velocity. The cap is about two triangle widths.</p>
+<p><strong>No overlap</strong> is the invariant from section 5: every substep starts from a state proven free of overlap and is not allowed to end in anything else. The solver proposes; the continuous test disposes.</p>
 
-<p><strong>Cap particle speed</strong> at roughly one grid cell per substep. A particle moving faster than that can cross geometry the broad phase never paired it with, and tunnel straight through.</p>
+<p><strong>No blow-up</strong> comes from the same place. Velocity is <code>Δx / h</code>, so an explosion is always, underneath, a particle that moved too far in one substep. Every particle has a <strong>displacement budget</strong>: after the first solver pass has shown where its body is heading, it may end up no further off that path than as far again as it has already moved, plus a little slack. Nothing can be flung, because nothing can be moved far. On top of that sits a plain speed limit — one cell per substep — and a guard that replaces any non-finite number with the position the particle started the substep at.</p>
 
-<div class="callout gotcha">
-  <span class="tag">A guard that caused the bug it was meant to prevent</span>
-  <p>Two mistakes are easy to make here, and this engine made both.</p>
-  <p><strong>Capping wall corrections too.</strong> A wall is an exact plane whose normal is never ambiguous, so it should always resolve fully. Capping it meant a particle far outside was pulled back only a little each iteration — the cap became an escape hatch. Walls must be exempt.</p>
-  <p><strong>Clamping velocity by rewriting position.</strong> If you clamp the speed and then recompute position from it, you undo the contact resolution that produced the large movement in the first place — shoving an escaping particle right back out through the wall. Clamp the velocity; leave the position where the solver put it.</p>
+<div class="callout">
+  <span class="tag">The budget and the contact list are the same idea</span>
+  <p>The budget is not only a safety net. It is what makes the contact list <em>complete</em>: contacts are generated for every pair whose paths could come within reach, and "could" is only well defined if paths are bounded. Without the budget, a constraint could move a particle somewhere no contact was generated for, and the continuous test would have nothing to check it against.</p>
+  <p>It is sized from what the solver actually did, not from velocity alone, so it stays out of the way of joints, the mouse grab and shape matching — all of which legitimately move particles that were standing still.</p>
 </div>
 
 <div class="callout gotcha">
-  <span class="tag">Five ways this engine exploded</span>
+  <span class="tag">Ways this engine exploded</span>
   <p>Every one was found by a sweep that runs the parameter grid, every shape, violent drags and crowded piles, and flags anything that loses control. None were guessable from reading the code.</p>
   <p><strong>1. Mass spread.</strong> Area-weighted mass gives sliver triangles almost nothing. A two-legged body reached 270:1 <em>inside itself</em>. Corrections are weighted by INVERSE mass, so the area constraint moved the featherweights a hundred times further than their neighbours and dragged a leg through the body, with no collision involved at all.</p>
   <p><strong>2. Unit determinant does not mean bounded.</strong> Normalising the linear goal to preserve area leaves singular values √k and 1/√k for condition number k. A body crushed to 1% of its height produced a goal stretching it tenfold. Shape matching became a launcher. Clamping the singular values fixes it.</p>
   <p><strong>3. The mouse grab teleported.</strong> Any unbounded position jump becomes Δx/h of velocity.</p>
-  <p><strong>4. Contacts stacked.</strong> Gauss-Seidel applies each correction in full, in turn. A particle caught between sixteen overlapping triangles was corrected sixteen times and launched. Dividing by the contact load fixes it — scaling both sides equally, so momentum still balances.</p>
-  <p><strong>5. Self collision measured the wrong distance.</strong> Near in space is not a fold; near in the <em>material</em> is. Gating on triangle hops fixed the noise, but the hop graph has to be built on shared EDGES: ear clipping leaves one vertex shared by a dozen triangles, so a vertex graph has enormous degree and two hops swallowed the entire mesh, silently switching self collision off.</p>
+  <p><strong>4. Pushing out of an overlap made energy.</strong> The old contact solver let bodies overlap and then pushed them apart, and every push became speed. A settling stack tripled its energy with restitution and friction both at zero. Not letting overlaps happen removes the source; the velocity pass takes back what the margin itself still pushes.</p>
+  <p><strong>5. Pressure applied in one frame.</strong> See the area constraint. A parameter that changes a body's equilibrium has to be approached, not jumped to.</p>
+  <p><strong>6. A body added on top of another.</strong> There is no valid place for it, and any attempt to push the two apart afterwards is a launch. It now starts small, at the nearest free point, and grows.</p>
 </div>
 
-<p>Finally, containment is enforced as a hard invariant after each frame. The contact solver still does the real work — it is what gives walls friction and bounce — but it is an iterative solver, and under a punishing mass ratio a single pass can leave a particle outside. The world is a closed box, so that is made true by construction rather than hoped for.</p>
+<div class="callout gotcha">
+  <span class="tag">A fallback that froze everything</span>
+  <p>The first version of "cut the motion back" scaled the motion of whole bodies. It was correct, and it felt terrible: one foot corner crushed against a wall — three particles with nowhere to go — froze the entire body, substep after substep, for as long as the mouse kept pressing.</p>
+  <p>Cutting back only the particles of the failing pair is just as safe and leaves the rest of the body free. Cut-backs under a violent drag dropped about eightyfold.</p>
+</div>
 
 <!-- ==================== 8 ==================== -->
 <h2 id="limits"><span class="num">09</span>Known limits</h2>
@@ -1005,7 +923,11 @@ t₂       −= n · λ · w₂ · invMass[t₂]</pre>
 
 <p><strong>Large mass ratios.</strong> Something heavy resting on something very soft is the classic weakness of position-based solvers. Corrections propagate one constraint at a time, so a chain of light particles under a heavy body needs many iterations to communicate the load — and in practice more iterations barely help. It degrades into excess squashiness rather than instability.</p>
 
-<p><strong>Self collision under extreme crushing.</strong> Nearest-edge push-out is a local heuristic. Crush a thin strip to a fraction of its length and enough particles end up deep inside the wrong triangles that the resolution directions start disagreeing. It stays finite and contained, but transient speeds get high. Ordinary folding is fine.</p>
+<p><strong>Jamming.</strong> Non-penetration is absolute, so a configuration with no legal way forward simply stops. Drag a body hard into a corner that is already full and the particles being crushed are held in place until the pressure comes off. Nothing overlaps and nothing explodes — but the body is not being simulated accurately while it is jammed, it is being prevented from doing something impossible.</p>
+
+<p><strong>A visible gap.</strong> Bodies rest a contact margin apart, about a pixel at the default zoom, rather than touching. The margin is the room contacts need to act before anything meets; shrinking it makes the solver rely on the cut-back more often.</p>
+
+<p><strong>Soft stacks wobble apart.</strong> With stiff settings (α ≈ 0.85, β ≈ 0.25) a stack of four boxes stands indefinitely. With very soft ones (β near 1) each box is a slab of jelly that barely holds its proportions, and the upper boxes slide off within a few seconds. Everything comes fully to rest and no energy is made; it is the material, not the solver, that will not stack.</p>
 
 <p><strong>One rest shape, forever.</strong> No plasticity, no tearing, no remembering a new pose. This is inherent: the entire restoring mechanism is defined relative to a single stored shape.</p>
 
@@ -1026,9 +948,16 @@ t₂       −= n · λ · w₂ · invMass[t₂]</pre>
   <li><strong>Free fall matches ½gt².</strong> Verifies the integrator independently of everything else.</li>
   <li><strong>A stretched body returns to its rest size.</strong> Stretch 2.5×, release, settle, measure.</li>
   <li><strong>Nothing leaves the world, ever</strong> — across mass ratios, stiffnesses, and violent folds.</li>
+  <li><strong>Nothing overlaps, ever.</strong> An audit re-derives overlap from particle positions alone — do any two outlines cross, does either hold a point of the other, does any outline cross itself — and runs after <em>every frame</em> of every scenario. It shares no state with the step, so a bug in the contact list cannot hide itself.</li>
+  <li><strong>The continuous test never lies in the unsafe direction.</strong> Twenty thousand random motions: replay each to the fraction the test reported safe and measure the gap along the way.</li>
   <li><strong>A settled pile actually stops moving</strong>, which is what catches restitution jitter.</li>
   <li><strong>Turning a feature off changes the result.</strong> Area preservation must measurably beat no area preservation; clusters must bend measurably more than a global match.</li>
 </ul>
+
+<div class="callout hint">
+  <span class="tag">Try to break it on purpose</span>
+  <p>A guarantee is only as good as the attempts made on it. The torture run fires bodies at each other at the speed limit, thrashes a grabbed particle around a full box, drives a pinned body straight through a pile by writing its particles directly, adds bodies on top of one another, teleports pressed bodies to their rest shape, toggles self collision while a strip is folding, and walks every slider across its whole range mid-run — forty thousand frames, each one audited.</p>
+</div>
 
 <div class="callout">
   <span class="tag">Measure the right thing</span>
@@ -1041,7 +970,9 @@ t₂       −= n · λ · w₂ · invMass[t₂]</pre>
 
 <p>Drawing is deliberately dull, which is the point: the simulation owns the positions and the renderer only reads them.</p>
 
-<p>The camera is orthographic and everything sits in the z = 0 plane. Each body gets one mesh whose index buffer is the rest triangulation — uploaded once, never touched again, because topology never changes — plus a line loop for the silhouette. Per frame, only the position buffer is rewritten.</p>
+<p>The camera is orthographic and everything sits in the z = 0 plane. Each body gets one mesh for the fill plus a line loop for the silhouette.</p>
+
+<p>The fill is re-triangulated from the <em>current</em> outline every frame. The rest triangulation is only a valid cover of the rest shape: once a body dents, one of its diagonals can lie outside the outline, and a fill drawn over it would spill past the silhouette — showing an overlap between two bodies whose outlines are in fact apart. What is drawn is exactly the outline the collision system guarantees.</p>
 
 <div class="callout hint">
   <span class="tag">Debug views earn their keep</span>
@@ -1058,13 +989,15 @@ t₂       −= n · λ · w₂ · invMass[t₂]</pre>
     <tr><td>β</td><td class="n">0 – 1.0</td><td>How forgiving the goal is. 0 demands the exact rest shape; 1 allows stretch and shear at constant area.</td></tr>
     <tr><td>cluster size</td><td class="n">0 – 0.6</td><td>Region size as a fraction of the body. 0 is a single global region and resists bending; smaller regions bend more.</td></tr>
     <tr><td>area stiffness</td><td class="n">0 – 1.0</td><td>How firmly enclosed area is held. Raise it if soft bodies flatten under load.</td></tr>
-    <tr><td>pressure</td><td class="n">0.6 – 1.6</td><td>Target area as a multiple of rest. Above 1 inflates the body like a balloon.</td></tr>
+    <tr><td>pressure</td><td class="n">0.6 – 1.6</td><td>Target area as a multiple of rest. Above 1 inflates the body like a balloon. Bodies ease toward it rather than jumping.</td></tr>
     <tr><td>substeps</td><td class="n">4 – 16</td><td>Time slices per frame. The first thing to raise when contacts look mushy.</td></tr>
     <tr><td>iterations</td><td class="n">1 – 4</td><td>Solver passes per slice. Helps when many constraints compete; usually beaten by substeps.</td></tr>
     <tr><td>joint compliance</td><td class="n">0 – 0.05</td><td>Inverse stiffness of a distance constraint, in m/N. 0 is a rigid link; larger values let the joint stretch like a spring.</td></tr>
     <tr><td>restitution</td><td class="n">0 – 0.9</td><td>Bounciness. Suppressed below a small threshold so piles can settle.</td></tr>
     <tr><td>friction</td><td class="n">0 – 1.5</td><td>Coulomb limit on sliding. Near 0 bodies slide like ice; high values make piles stack.</td></tr>
     <tr><td>damping</td><td class="n">0 – 2</td><td>Bleeds velocity over time. A little makes motion look viscous; too much makes it look like syrup.</td></tr>
+    <tr><td>contact margin</td><td class="n">0.025</td><td>Gap the contact solver keeps between surfaces. Not a slider: it is the room contacts need to act in.</td></tr>
+    <tr><td>min separation</td><td class="n">0.0025</td><td>Gap the continuous test refuses to let any pair go below. The hard floor under the margin.</td></tr>
   </tbody>
 </table>
 
@@ -1083,7 +1016,7 @@ t₂       −= n · λ · w₂ · invMass[t₂]</pre>
   <li><strong>Müller, Heidelberger, Teschner, Gross (2005)</strong> — <em>Meshless Deformations Based on Shape Matching.</em> The origin of the whole approach, including clusters and plasticity.</li>
   <li><strong>Müller, Heidelberger, Hennix, Ratcliff (2007)</strong> — <em>Position Based Dynamics.</em> Where solving constraints on positions rather than forces is laid out properly.</li>
   <li><strong>Macklin, Müller, Chentanez (2016)</strong> — <em>XPBD.</em> Makes stiffness independent of iteration count, and argues the case for many small substeps.</li>
-  <li><strong>Ericson (2004)</strong> — <em>Real-Time Collision Detection.</em> The reference for SAT, closest-point queries, and spatial hashing.</li>
+  <li><strong>Ericson (2004)</strong> — <em>Real-Time Collision Detection.</em> The reference for closest-point queries and conservative advancement.</li>
 </ul>
 
 <div class="end">

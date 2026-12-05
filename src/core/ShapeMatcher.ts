@@ -126,6 +126,8 @@ export function clampStretch(m: Float64Array, limit: number): void {
  *             1 = full linear transform, area-normalised so it cannot inflate).
  * @param goal  accumulator, flat xy, += weighted goal
  * @param goalW accumulator, += weight (a particle in several clusters averages them)
+ * @param scale size of the goal shape relative to the rest shape — below 1 while
+ *              a body is still growing into place
  */
 export function matchCluster(
   cl: Cluster,
@@ -134,6 +136,7 @@ export function matchCluster(
   beta: number,
   goal: Float64Array,
   goalW: Float64Array,
+  scale = 1,
 ): void {
   const ids = cl.idx
   const q = cl.q
@@ -210,6 +213,8 @@ export function matchCluster(
       g11 = beta * T[3] + (1 - beta) * co
     }
   }
+
+  if (scale !== 1) { g00 *= scale; g01 *= scale; g10 *= scale; g11 *= scale }
 
   // 4. goals g_i = G·q_i + c
   for (let i = 0; i < n; i++) {

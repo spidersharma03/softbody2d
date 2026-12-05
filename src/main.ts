@@ -31,11 +31,34 @@ function spawn(shape: Shape, colour = nextColour()): SoftBody {
 
 const rand = (a: number, b: number) => a + Math.random() * (b - a)
 
-function dropBall(): void { spawn(disk(rand(-6, 6), rand(9, 12), rand(0.8, 1.4), 20)) }
-function dropCreature(): void { spawn(biped(rand(-6, 6), rand(9, 12), rand(1.1, 1.6))) }
-function dropLumpy(): void { spawn(lobed(rand(-6, 6), rand(9, 12), rand(1.0, 1.5), Math.random() < 0.5 ? 2 : 3, rand(0.3, 0.42), 28, rand(0, 6))) }
-function dropBox(): void { spawn(box(rand(-6, 6), rand(9, 12), rand(1.6, 2.6), rand(1.2, 2.0), 5, 4)) }
-function dropPoly(): void { spawn(regular(rand(-6, 6), rand(9, 12), rand(1.0, 1.5), 5 + Math.floor(rand(0, 3)), rand(0, 3))) }
+/**
+ * Drop a new body somewhere it fits. A body is never created on top of another:
+ * the shape is tried at random spots near the top of the world, then anywhere,
+ * and if the world is too full to take it nothing is added.
+ */
+function drop(make: (x: number, y: number) => Shape): void {
+  for (let attempt = 0; attempt < 60; attempt++) {
+    const shape = attempt < 30
+      ? make(rand(-6, 6), rand(9, 12))
+      : make(rand(-8, 8), rand(2, 12))
+    if (!world.canPlace(shape)) continue
+    spawn(shape)
+    return
+  }
+  flash('no room for another body')
+}
+
+function dropBall(): void { const r = rand(0.8, 1.4); drop((x, y) => disk(x, y, r, 20)) }
+function dropCreature(): void { const s = rand(1.1, 1.6); drop((x, y) => biped(x, y, s)) }
+function dropLumpy(): void {
+  const r = rand(1.0, 1.5), lobes = Math.random() < 0.5 ? 2 : 3, depth = rand(0.3, 0.42), rot = rand(0, 6)
+  drop((x, y) => lobed(x, y, r, lobes, depth, 28, rot))
+}
+function dropBox(): void { const w = rand(1.6, 2.6), h = rand(1.2, 2.0); drop((x, y) => box(x, y, w, h, 5, 4)) }
+function dropPoly(): void {
+  const r = rand(1.0, 1.5), sides = 5 + Math.floor(rand(0, 3)), rot = rand(0, 3)
+  drop((x, y) => regular(x, y, r, sides, rot))
+}
 
 /** Vertical chain of small bodies, top pinned, joined link to link. */
 function chainScene(): void {
@@ -70,7 +93,7 @@ function bridgeScene(): void {
   }
   const last = planks[count - 1]
   for (let i = 0; i < last.n; i++) {
-    if (last.x[i * 2] > 8.4) last.setPinned(i, true)
+    if (last.x[i * 2] > 7.4) last.setPinned(i, true)
   }
   for (let i = 1; i < count; i++) {
     // join the right edge of one plank to the left edge of the next
@@ -147,7 +170,7 @@ buttons(gScene, [
   { label: 'Box', onClick: dropBox },
   { label: 'Polygon', onClick: dropPoly },
   { label: 'Lumpy', onClick: dropLumpy },
-  { label: 'Rest shape', onClick: () => { for (const b of world.bodies) b.resetToRest() } },
+  { label: 'Rest shape', onClick: () => { for (const b of world.bodies) world.tryResetToRest(b) } },
   { label: 'Reset', onClick: resetScene },
   { label: 'Chain', onClick: chainScene },
   { label: 'Bridge', onClick: bridgeScene },
@@ -169,6 +192,14 @@ function togglePause(): void {
 // --- interaction ----------------------------------------------------------
 
 const mouse = { x: 0, y: 0 }
+
+/** A short notice in the HUD, for when a request cannot be honoured. */
+let notice = ''
+let noticeUntil = 0
+function flash(text: string): void {
+  notice = text
+  noticeUntil = performance.now() + 2500
+}
 
 function pickParticle(wx: number, wy: number): { body: SoftBody; particle: number } | null {
   let best: { body: SoftBody; particle: number } | null = null
@@ -309,7 +340,8 @@ function frame(now: number): void {
     `triangles  ${tris}\n` +
     `contacts   ${world.contactTotal}\n` +
     `joints     ${world.distance.liveCount}\n` +
-    `step       ${smoothedMs.toFixed(2)} ms`
+    `step       ${smoothedMs.toFixed(2)} ms` +
+    (now < noticeUntil ? `\n\n${notice}` : '')
 
   requestAnimationFrame(frame)
 }

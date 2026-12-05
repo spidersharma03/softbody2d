@@ -31,6 +31,7 @@ export function solveStretchLimits(
   const x = b.x
   const w = b.invMass
   const rest = b.edgeRest
+  const growth = b.growth
 
   for (let e = 0, k = 0; e < edges.length; e += 2, k++) {
     const i = edges[e], j = edges[e + 1]
@@ -43,7 +44,7 @@ export function solveStretchLimits(
     const len = Math.sqrt(dx * dx + dy * dy)
     if (len < 1e-9) continue
 
-    const r = rest[k]
+    const r = rest[k] * growth
     const hi = r * maxStretch
     const lo = r * minStretch
     // Inactive in the normal range — this is a limit, not a spring.

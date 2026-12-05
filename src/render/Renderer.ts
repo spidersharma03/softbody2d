@@ -1,11 +1,19 @@
 import * as THREE from 'three'
 import type { SoftBody } from '../core/SoftBody'
 import type { Bounds, World } from '../core/World'
+import { earClip } from '../geom/triangulate'
 
 /**
  * three.js view of the world: orthographic camera looking down −Z, everything in
- * the z = 0 plane. Each body owns a filled mesh over its fixed triangulation plus
- * a line loop for the silhouette; only the position attribute changes per frame.
+ * the z = 0 plane. Each body owns a filled mesh plus a line loop for the
+ * silhouette.
+ *
+ * The fill is re-triangulated from the CURRENT outline every frame rather than
+ * drawn over the fixed rest triangulation. The rest triangulation is only a
+ * valid cover of the rest shape: once a body dents, one of its diagonals can
+ * lie outside the outline, and a fill drawn over it would spill past the
+ * silhouette — showing an overlap between two bodies whose outlines are in fact
+ * apart. What is drawn is exactly the outline the collision system guarantees.
  */
 
 interface BodyView {
@@ -14,6 +22,8 @@ interface BodyView {
   outline: THREE.LineLoop
   positions: Float32Array
   outlinePositions: Float32Array
+  indices: Uint32Array
+  ring: number[]
 }
 
 export class Renderer {
@@ -28,6 +38,7 @@ export class Renderer {
   private linkCap = 0
   private pending: THREE.Points
   private padding = 0.4
+  private revision = -1
 
   constructor(canvas: HTMLCanvasElement, private world: World) {
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true })
@@ -129,7 +140,8 @@ export class Renderer {
     const positions = new Float32Array(body.n * 3)
     const geom = new THREE.BufferGeometry()
     geom.setAttribute('position', new THREE.BufferAttribute(positions, 3))
-    geom.setIndex(new THREE.BufferAttribute(new Uint32Array(body.tris), 1))
+    const indices = new Uint32Array(Math.max(3, (body.outline.length - 2) * 3))
+    geom.setIndex(new THREE.BufferAttribute(indices, 1))
 
     const colour = new THREE.Color(body.color)
     const mesh = new THREE.Mesh(
@@ -150,11 +162,14 @@ export class Renderer {
 
     this.root.add(mesh)
     this.root.add(outline)
-    return { body, mesh, outline, positions, outlinePositions }
+    mesh.frustumCulled = false
+    outline.frustumCulled = false
+    return { body, mesh, outline, positions, outlinePositions, indices, ring: Array.from(body.outline) }
   }
 
   /** Add/remove views so they match the world's body list. */
   sync(): void {
+    this.revision = this.world.revision
     const alive = new Set<number>()
     for (const body of this.world.bodies) {
       alive.add(body.id)
@@ -174,6 +189,8 @@ export class Renderer {
 
   /** Push current particle positions into the GPU buffers. */
   update(): void {
+    // The world can drop a body on its own (one that was added with nowhere to go).
+    if (this.revision !== this.world.revision) this.sync()
     for (const view of this.views.values()) {
       const { body, positions, outlinePositions } = view
       for (let i = 0; i < body.n; i++) {
@@ -185,6 +202,11 @@ export class Renderer {
         outlinePositions[i * 3] = body.x[p * 2]
         outlinePositions[i * 3 + 1] = body.x[p * 2 + 1]
       }
+      const tris = earClip(body.x, view.ring)
+      const count = Math.min(tris.length, view.indices.length)
+      for (let i = 0; i < count; i++) view.indices[i] = tris[i]
+      view.mesh.geometry.index!.needsUpdate = true
+      view.mesh.geometry.setDrawRange(0, count)
       view.mesh.geometry.getAttribute('position').needsUpdate = true
       view.outline.geometry.getAttribute('position').needsUpdate = true
     }

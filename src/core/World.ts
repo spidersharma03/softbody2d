@@ -1,10 +1,10 @@
-import { BroadPhase } from '../collision/BroadPhase'
 import {
-  closestOnTriangle, makeContact, pointInTriangle, triTriSAT,
-  type Contact,
-} from '../collision/NarrowPhase'
-import { solveContactPositions, solveContactVelocities } from '../collision/ContactSolver'
-import { solveArea } from './AreaConstraint'
+  makeContact, solveContactPositions, solveContactVelocities, type Contact,
+} from '../collision/ContactSolver'
+import { pointSegment, safeFraction, seg } from '../collision/Proximity'
+import { pairGap, pointInPoly, selfGap, type Poly } from '../collision/Validate'
+import type { Shape } from '../geom/shapes'
+import { polygonArea, solveArea } from './AreaConstraint'
 import { solveStretchLimits } from './StretchLimit'
 import { DistanceKind, DistanceSet, type DistanceOptions } from './constraints/DistanceSet'
 import { ParticlePool } from './ParticlePool'
@@ -15,7 +15,7 @@ export interface WorldParams {
   gravity: number
   substeps: number
   iterations: number
-  /** shape-match stiffness, expressed per frame — see stepOnce() for the substep correction */
+  /** shape-match stiffness, expressed per frame — see step() for the substep correction */
   alpha: number
   /** blend toward the linear-deformation goal */
   beta: number
@@ -36,6 +36,16 @@ export interface WorldParams {
    */
   maxStretch: number
   minStretch: number
+  /**
+   * Gap the contact solver keeps between surfaces. Bodies rest this far apart.
+   * It is the working room that lets contacts act before anything touches.
+   */
+  contactMargin: number
+  /**
+   * Gap the continuous test refuses to let any pair go below — the hard floor
+   * under `contactMargin`. Must be smaller than it, and greater than zero.
+   */
+  minSeparation: number
 }
 
 export interface Bounds {
@@ -52,40 +62,74 @@ export interface Grab {
   y: number
 }
 
+/**
+ * The world, and the step that advances it.
+ *
+ * NON-PENETRATION IS AN INVARIANT, NOT A TARGET. Every substep starts from a
+ * state in which no outline crosses another, and ends in one:
+ *
+ *  1. Contacts are speculative. Every particle/edge pair that could come within
+ *     reach this substep gets a contact that keeps the pair `contactMargin`
+ *     apart. Approaches are stopped before they become overlaps.
+ *
+ *  2. The solver's result is then CHECKED, pair by pair, by a conservative
+ *     continuous test over the whole motion from the start of the substep
+ *     (`safeFraction`). It proves the motion safe or says how far it is safe.
+ *
+ *  3. A pair that fails gets hard constraints and the contacts are re-solved.
+ *     Whatever still fails after that is not negotiated with: the bodies
+ *     involved have their motion for this substep cut back to the part that was
+ *     proven safe. Cutting back can only remove motion, so it terminates, and a
+ *     body that does not move at all is always safe.
+ *
+ * Step 3 is what makes this a guarantee rather than a tendency: an iterative
+ * solver can always fail to converge, and here failing to converge costs a
+ * little momentum instead of an overlap.
+ *
+ * The same check guards against explosions from the other direction. No
+ * particle may move further in a substep than its body's displacement budget,
+ * so velocity — which is derived as Δx/h — is bounded by construction.
+ */
 export class World {
-  /**
-   * How many steps apart two triangles must be in the mesh before they are
-   * allowed to collide with each other. See `selfExclude` for why this is
-   * measured along the material rather than through space.
-   */
-  static readonly SELF_COLLISION_HOPS = 2
+  /** Gauss-Seidel sweeps over the contacts per solver iteration. */
+  static readonly CONTACT_SWEEPS = 3
+  /** Times the solver is given a chance to fix a failed pair before its motion is cut back. */
+  static readonly RESOLVE_PASSES = 2
 
   /**
-   * Per-substep movement budgets, as fractions of the CFL step (one broad-phase
-   * cell per substep). Contacts get the largest allowance because they have to
-   * clear real penetration quickly; a dragged particle and a violated joint do
-   * not, and both become slingshots at the full budget — velocity is Δx/h, so a
-   * whole cell per substep is already ~190 units/s.
+   * Per-substep movement budgets, as fractions of the CFL step. A dragged
+   * particle and a violated joint both become slingshots at the full budget —
+   * velocity is Δx/h, so a whole cell per substep is already ~190 units/s.
    */
-  /**
-   * Fraction of a contact's penetration removed per projection.
-   *
-   * Resolving penetration in full each substep is what breaks stacks. Velocity is
-   * derived as Δx/h, so a positional shove of 0.26 becomes 125 units/s of real
-   * kinetic energy — energy that was never in the system. In a stack the shoves
-   * from many contacts compound, penetration grows rather than shrinks, and the
-   * pile launches itself: total energy measured 309 → 1091 with restitution and
-   * friction both at zero, so the velocity pass was not even involved.
-   *
-   * Removing only a fraction per projection (Baumgarte-style relaxation) still
-   * clears 1 − (1 − r)^(substeps × iterations) of the error per frame — 96% at
-   * r = 0.35 with eight substeps — while keeping each individual Δx small enough
-   * that Δx/h stays physical.
-   */
-  static readonly CONTACT_RELAXATION = 0.35
-
   static readonly GRAB_BUDGET = 0.25
   static readonly CONSTRAINT_BUDGET = 0.5
+
+  /**
+   * A body may move this much further in a substep than its velocity alone
+   * would carry it, as a fraction of the mean boundary edge. The allowance is
+   * what lets a resting body respond to a push; the cap is what stops a bad
+   * correction from becoming a launch.
+   */
+  static readonly DISPLACEMENT_SLACK = 0.2
+  /**
+   * …plus this multiple of the distance it has already covered in the substep.
+   * A fast body needs room to be deflected, not only stopped. At 0.5 a dragged
+   * pile had its motion cut back in 18% of substeps; at 1 it is about 1%, for
+   * about a quarter more contact work.
+   */
+  static readonly DISPLACEMENT_GAIN = 1
+
+  /**
+   * How fast a body's pressure follows the setting, in multiples of rest area
+   * per second. Slow on purpose: with a high β a body has almost no resistance
+   * to changing its proportions, and extra pressure reshapes it (a 2.2 × 1.2 box
+   * at 1.08× settles nearer 2.0 × 1.65). Let that happen in a tenth of a second
+   * and the box throws itself off the floor; over most of a second it just
+   * settles into its new shape.
+   */
+  static readonly PRESSURE_RATE = 0.15
+  /** How fast a body that started small grows, in fractions of full size per second. */
+  static readonly GROWTH_RATE = 1.5
 
   readonly bodies: SoftBody[] = []
 
@@ -99,85 +143,92 @@ export class World {
     gravity: 12,
     substeps: 8,
     iterations: 1,
-    alpha: 0.85,
-    beta: 0.25,
-    areaStiffness: 0.6,
-    pressure: 1,
+    alpha: 0.43,
+    beta: 0.96,
+    areaStiffness: 0.61,
+    pressure: 1.08,
     restitution: 0.1,
     friction: 0.4,
     damping: 0.15,
     selfCollision: true,
     maxStretch: 1.6,
     minStretch: 0.4,
+    contactMargin: 0.025,
+    minSeparation: 0.0025,
   }
 
   grab: Grab | null = null
 
-  /**
-   * Diagnostics for the safety guards. `clamped` counts particle-substeps where
-   * the CFL speed limit engaged — it is the one operation in the step that is not
-   * momentum conserving, so a non-zero value explains centre-of-mass drift.
-   */
-  readonly stats = { clamped: 0 }
+  /** Bumped whenever a body is added or removed, so views can resync. */
+  revision = 0
 
-  // --- flattened triangle soup, rebuilt whenever the body set changes ---
-  private triCount = 0
-  private triBody = new Int32Array(0)
-  private triIdx = new Uint32Array(0)
-  private triAABB = new Float64Array(0)
-  private triDegenerate = new Uint8Array(0)
-  /** per-triangle boundary-edge mask, mirrored from each body */
-  private triBoundary = new Uint8Array(0)
   /**
-   * Triangle pairs that may never self-collide, keyed as i*triCount + j (i < j).
+   * Diagnostics for the safety guards, reset every step.
    *
-   * Self collision means the body FOLDED: two patches far apart IN THE MATERIAL
-   * have met in space. Nearness in space is not the test — a bent elbow puts
-   * neighbouring triangles close together, and that is deformation, not a fold.
-   *
-   * Distance is therefore measured along the mesh, in triangle hops. Euclidean
-   * rest distance looks equivalent and is not: the biped's two legs sit a few
-   * millimetres apart in rest space but are a long way apart along the material,
-   * so a distance gate wide enough to silence the notch also stops the legs from
-   * ever colliding, and a whipped creature puts one leg straight through the
-   * other. Hop distance separates the two cases correctly.
+   * `clamped`   particle-substeps where the speed limit engaged
+   * `limited`   particle-substeps where the displacement budget engaged
+   * `hard`      pairs the continuous test caught and the solver then fixed
+   * `truncated` substeps in which some body's motion had to be cut back
+   * `rejected`  bodies dropped because there was no free space to put them in
    */
-  private selfExclude = new Set<number>()
-  private broad = new BroadPhase(1)
+  readonly stats = { clamped: 0, limited: 0, hard: 0, truncated: 0, rejected: 0 }
+
+  // --- collision topology, rebuilt whenever the body set changes ---
+  /** boundary edges of every body, as flat pool indices; a→b runs along the outline */
+  private edgeA = new Int32Array(0)
+  private edgeB = new Int32Array(0)
+  /** first edge of each body; one extra entry holds the total */
+  private edgeStart = new Int32Array(1)
+  /** mean boundary edge length — the length scale of the collision geometry */
+  private scale = 1
+  /** mean triangle extent — the length scale of the speed limits */
+  private cell = 1
   private topologyDirty = true
+
+  // --- per-substep scratch ---
+  /**
+   * Where each particle stood after the first solver pass of the substep, and
+   * how far from there its body's particles may still end up. Together they
+   * bound the substep's motion: a particle starts at `prev` and finishes within
+   * `bodyR` of `mid`, so its whole path lies in the box around those two points.
+   */
+  private mid = new Float64Array(0)
+  private bodyR = new Float64Array(0)
+  /** furthest any particle of the body is from `prev` at `mid` — in the world, and relative to the body's own drift */
+  private bodyFar = new Float64Array(0)
+  private bodyFarRel = new Float64Array(0)
+  private bodyDrift = new Float64Array(0)
+  private edgeBoxSelf = new Float64Array(0)
+  private bodyBox = new Float64Array(0)
+  private edgeBox = new Float64Array(0)
+  private edgePick = new Int32Array(0)
+  private disp = new Float64Array(0)
+  private parent = new Int32Array(0)
+  private groupMin = new Float64Array(0)
+  private bodyScale = new Float64Array(0)
+  private pscale = new Float64Array(0)
 
   // --- contact pool: contacts are recycled every substep, never reallocated ---
   private contactPool: Contact[] = []
   private contactCount = 0
-  /** live contact list — read `contactTotal` entries; the array itself is reused */
-  get contacts(): readonly Contact[] { return this.contactPool }
-  get contactTotal(): number { return this.contactCount }
+  private active: Contact[] = []
+  private activeCount = 0
+  /** contacts that pushed during the last substep — read `contactTotal` entries */
+  get contacts(): readonly Contact[] { return this.active }
+  get contactTotal(): number { return this.activeCount }
 
-  /** contacts touching each particle this substep, by flat pool index */
-  private contactLoad = new Int32Array(0)
-  /**
-   * Positional correction applied to each particle by contacts this substep.
-   *
-   * Velocity is derived as Δx/h, which silently turns penetration recovery into
-   * real kinetic energy: a 0.26 shove becomes 125 units/s that was never in the
-   * system. In a stack those shoves compound and the pile launches itself.
-   * Subtracting this from Δx before dividing by h keeps the push-out purely
-   * geometric — separation speed then comes from restitution, where it belongs.
-   */
-  private contactPush = new Float64Array(0)
-
-  private mtv = { nx: 0, ny: 0, depth: 0 }
-  private near = { dist: 0, w0: 0, w1: 0, w2: 0 }
-  private TA = new Float64Array(6)
-  private TB = new Float64Array(6)
+  private lastSelfCollision = true
 
   add(body: SoftBody): SoftBody {
     // alloc first: it may reallocate the pool, which invalidates every existing view.
     const base = this.particles.alloc(body.n)
     this.bodies.push(body)
     body.bindTo(this.particles, base)
+    // Not yet part of the checked state: the next step decides how it enters.
+    body.fresh = true
     this.refreshViews()
     this.topologyDirty = true
+    this.revision++
     return body
   }
 
@@ -186,8 +237,10 @@ export class World {
     if (i < 0) return
     this.bodies.splice(i, 1)
     this.distance.removeForBody(body.id)
+    if (this.grab?.body === body) this.grab = null
     this.rebuildParticles()
     this.topologyDirty = true
+    this.revision++
   }
 
   clear(): void {
@@ -196,6 +249,9 @@ export class World {
     this.particles.clear()
     this.topologyDirty = true
     this.grab = null
+    this.activeCount = 0
+    this.contactCount = 0
+    this.revision++
   }
 
   private refreshViews(): void {
@@ -208,7 +264,11 @@ export class World {
    * constraints whose body is gone are dropped.
    */
   private rebuildParticles(): void {
-    const snaps = this.bodies.map(b => ({ x: Float64Array.from(b.x), v: Float64Array.from(b.v) }))
+    const snaps = this.bodies.map(b => ({
+      x: Float64Array.from(b.x),
+      v: Float64Array.from(b.v),
+      safe: Float64Array.from(this.particles.safe.subarray(b.base * 2, (b.base + b.n) * 2)),
+    }))
     this.particles.clear()
     for (const b of this.bodies) b.rebase(this.particles.alloc(b.n))
     this.refreshViews()
@@ -216,6 +276,7 @@ export class World {
       b.x.set(snaps[i].x)
       b.prev.set(snaps[i].x)
       b.v.set(snaps[i].v)
+      this.particles.safe.set(snaps[i].safe, b.base * 2)
       b.writeMassToPool()
     })
     const byId = new Map(this.bodies.map(b => [b.id, b]))
@@ -253,345 +314,795 @@ export class World {
     this.topologyDirty = true
   }
 
-  private rebuildTriangles(): void {
-    let count = 0
-    for (const b of this.bodies) count += b.tris.length / 3
-    this.triCount = count
-    this.triBody = new Int32Array(count)
-    this.triIdx = new Uint32Array(count * 3)
-    this.triAABB = new Float64Array(count * 4)
-    this.triDegenerate = new Uint8Array(count)
-    this.triBoundary = new Uint8Array(count)
+  private rebuildTopology(): void {
+    const nb = this.bodies.length
+    let edges = 0
+    for (const b of this.bodies) edges += b.outline.length
+    this.edgeA = new Int32Array(edges)
+    this.edgeB = new Int32Array(edges)
+    this.edgeStart = new Int32Array(nb + 1)
+    this.edgeBox = new Float64Array(edges * 4)
+    this.edgePick = new Int32Array(edges)
+    this.bodyR = new Float64Array(nb)
+    this.bodyFar = new Float64Array(nb)
+    this.bodyFarRel = new Float64Array(nb)
+    this.bodyDrift = new Float64Array(nb * 2)
+    this.edgeBoxSelf = new Float64Array(edges * 4)
+    this.bodyBox = new Float64Array(nb * 4)
+    this.parent = new Int32Array(nb)
+    this.groupMin = new Float64Array(nb)
+    this.bodyScale = new Float64Array(nb)
 
-    let t = 0
-    let edgeSum = 0
-    for (let bi = 0; bi < this.bodies.length; bi++) {
+    let k = 0
+    let lengthSum = 0
+    let extentSum = 0
+    let tris = 0
+    for (let bi = 0; bi < nb; bi++) {
       const b = this.bodies[bi]
-      for (let k = 0; k < b.tris.length; k += 3) {
-        this.triBody[t] = bi
-        this.triIdx[t * 3] = b.tris[k]
-        this.triIdx[t * 3 + 1] = b.tris[k + 1]
-        this.triIdx[t * 3 + 2] = b.tris[k + 2]
-        const a = b.tris[k] * 2, c = b.tris[k + 1] * 2, d = b.tris[k + 2] * 2
-        edgeSum += Math.max(
+      const o = b.outline
+      this.edgeStart[bi] = k
+      for (let i = 0; i < o.length; i++) {
+        const a = o[i], c = o[(i + 1) % o.length]
+        this.edgeA[k] = b.base + a
+        this.edgeB[k] = b.base + c
+        lengthSum += Math.hypot(b.rest[a * 2] - b.rest[c * 2], b.rest[a * 2 + 1] - b.rest[c * 2 + 1])
+        k++
+      }
+      for (let t = 0; t < b.tris.length; t += 3) {
+        const a = b.tris[t] * 2, c = b.tris[t + 1] * 2, d = b.tris[t + 2] * 2
+        extentSum += Math.max(
           Math.abs(b.rest[c] - b.rest[a]), Math.abs(b.rest[d] - b.rest[a]),
           Math.abs(b.rest[c + 1] - b.rest[a + 1]), Math.abs(b.rest[d + 1] - b.rest[a + 1]),
         )
-
-        const cx = (b.rest[a] + b.rest[c] + b.rest[d]) / 3
-        const cy = (b.rest[a + 1] + b.rest[c + 1] + b.rest[d + 1]) / 3
-        const rad = Math.sqrt(Math.max(
-          (b.rest[a] - cx) ** 2 + (b.rest[a + 1] - cy) ** 2,
-          (b.rest[c] - cx) ** 2 + (b.rest[c + 1] - cy) ** 2,
-          (b.rest[d] - cx) ** 2 + (b.rest[d + 1] - cy) ** 2,
-        ))
-        const restArea = Math.abs(
-          (b.rest[c] - b.rest[a]) * (b.rest[d + 1] - b.rest[a + 1]) -
-          (b.rest[c + 1] - b.rest[a + 1]) * (b.rest[d] - b.rest[a]),
-        ) * 0.5
-        // Ear clipping a shape with collinear runs (the biped's straight legs)
-        // can leave slivers. Their edge normals are numerical noise, so they are
-        // excluded from collision rather than allowed to emit garbage contacts.
-        this.triDegenerate[t] = restArea < rad * rad * 1e-3 ? 1 : 0
-        this.triBoundary[t] = b.triBoundary[k / 3]
-        t++
+        tris++
       }
     }
-    // A cell about the size of one triangle keeps buckets short in both directions.
-    this.broad.cellSize = count > 0 ? Math.max(0.05, edgeSum / count) : 1
-    this.buildSelfExclusions()
+    this.edgeStart[nb] = k
+    this.scale = edges > 0 ? Math.max(0.02, lengthSum / edges) : 1
+    this.cell = tris > 0 ? Math.max(0.05, extentSum / tris) : 1
     this.topologyDirty = false
   }
 
-  /** Flood out `SELF_COLLISION_HOPS` triangles from each triangle and bar those pairs. */
-  private buildSelfExclusions(): void {
-    this.selfExclude.clear()
-    const count = this.triCount
-    let base = 0
-
-    for (const body of this.bodies) {
-      const nTris = body.tris.length / 3
-
-      // Adjacency must be built on shared EDGES, not shared vertices. Ear clipping
-      // routinely leaves one vertex shared by a dozen triangles, so a vertex graph
-      // has huge degree and two hops swallows the whole mesh — which silently
-      // disabled self collision entirely. The edge graph is the triangulation's
-      // dual: degree at most three, and hop count actually measures distance
-      // along the material. Triangles sharing only a vertex are still excluded,
-      // by the direct test in the accept callback.
-      const byEdge = new Map<number, number[]>()
-      const adjacency: number[][] = []
-      for (let k = 0; k < nTris; k++) adjacency.push([])
-      for (let k = 0; k < nTris; k++) {
-        for (let c = 0; c < 3; c++) {
-          const v0 = this.triIdx[(base + k) * 3 + c]
-          const v1 = this.triIdx[(base + k) * 3 + ((c + 1) % 3)]
-          const key = v0 < v1 ? v0 * 1e6 + v1 : v1 * 1e6 + v0
-          let list = byEdge.get(key)
-          if (list === undefined) byEdge.set(key, list = [])
-          for (const other of list) {
-            adjacency[k].push(other)
-            adjacency[other - base].push(base + k)
-          }
-          list.push(base + k)
-        }
-      }
-
-      for (let k = 0; k < nTris; k++) {
-        const seed = base + k
-        const seen = new Set<number>([seed])
-        let frontier = [seed]
-        for (let hop = 0; hop < World.SELF_COLLISION_HOPS; hop++) {
-          const next: number[] = []
-          for (const t of frontier) {
-            for (const other of adjacency[t - base]) {
-              if (!seen.has(other)) { seen.add(other); next.push(other) }
-            }
-          }
-          frontier = next
-        }
-        for (const other of seen) {
-          if (other > seed) this.selfExclude.add(seed * count + other)
-        }
-      }
-      base += nTris
-    }
-  }
-
-  private updateTriangleAABBs(margin: number): void {
-    for (let t = 0; t < this.triCount; t++) {
-      const b = this.bodies[this.triBody[t]]
-      const i0 = this.triIdx[t * 3] * 2
-      const i1 = this.triIdx[t * 3 + 1] * 2
-      const i2 = this.triIdx[t * 3 + 2] * 2
-      const x0 = b.x[i0], y0 = b.x[i0 + 1]
-      const x1 = b.x[i1], y1 = b.x[i1 + 1]
-      const x2 = b.x[i2], y2 = b.x[i2 + 1]
-      this.triAABB[t * 4] = Math.min(x0, x1, x2) - margin
-      this.triAABB[t * 4 + 1] = Math.min(y0, y1, y2) - margin
-      this.triAABB[t * 4 + 2] = Math.max(x0, x1, x2) + margin
-      this.triAABB[t * 4 + 3] = Math.max(y0, y1, y2) + margin
-    }
-  }
-
-  /**
-   * Broad phase, run once per frame on slightly inflated AABBs so the candidate
-   * set stays valid across every substep.
-   */
-  private broadPhase(): void {
-    if (this.topologyDirty) this.rebuildTriangles()
-    for (const b of this.bodies) b.updateAABB()
-    this.updateTriangleAABBs(this.broad.cellSize * 0.35)
-
-    const selfCollision = this.params.selfCollision
-    this.broad.build(this.triCount, this.triAABB, (i, j) => {
-      const bi = this.triBody[i]
-      const bj = this.triBody[j]
-      if (this.triDegenerate[i] || this.triDegenerate[j]) return false
-
-      if (bi === bj) {
-        if (!selfCollision) return false
-        // Neighbouring triangles always "overlap" at their shared vertex.
-        for (let a = 0; a < 3; a++) {
-          for (let b = 0; b < 3; b++) {
-            if (this.triIdx[i * 3 + a] === this.triIdx[j * 3 + b]) return false
-          }
-        }
-        // Nearby along the material is deformation, not a fold. See `selfExclude`.
-        return !this.selfExclude.has(i < j ? i * this.triCount + j : j * this.triCount + i)
-      }
-      const A = this.bodies[bi]
-      const B = this.bodies[bj]
-      return !(A.maxX < B.minX || B.maxX < A.minX || A.maxY < B.minY || B.maxY < A.minY)
-    })
-  }
+  // ------------------------------------------------------------------ contacts
 
   private nextContact(): Contact {
     if (this.contactCount === this.contactPool.length) this.contactPool.push(makeContact())
     const c = this.contactPool[this.contactCount++]
     c.lambdaN = 0
-    c.restSep = 0
+    c.hard = false
+    c.near = true
     return c
   }
 
-  private loadTri(t: number, out: Float64Array): SoftBody {
-    const b = this.bodies[this.triBody[t]]
-    for (let k = 0; k < 3; k++) {
-      const p = this.triIdx[t * 3 + k] * 2
-      out[k * 2] = b.x[p]
-      out[k * 2 + 1] = b.x[p + 1]
-    }
-    return b
-  }
+  /**
+   * Create a contact for every particle/edge pair that could come within
+   * `margin` of each other during a motion in which every particle starts at
+   * `from` and finishes no further than its body's `bodyR` from `mid`.
+   *
+   * This list is also exactly the set of pairs the continuous test has to look
+   * at. A particle's whole path lies inside the box around its `from` and `mid`
+   * positions, grown by `bodyR`; an edge's inside the box around its endpoints'.
+   * If those boxes are further apart than the margin, the pair cannot get close,
+   * let alone cross.
+   *
+   * Boxes follow the motion instead of surrounding it. A body dragged half a
+   * unit in one substep sweeps a thin lane, not a disc a unit across — and a
+   * disc that size pairs it with half the scene. For pairs within ONE body the
+   * boxes are taken relative to the body's own average motion, which is what
+   * matters there: a body flying across the world is not moving relative to
+   * itself.
+   *
+   * Every particle of a body is tested, not only those on its outline, so an
+   * interior particle cannot be squeezed out into a neighbour either.
+   */
+  private findContacts(from: Float64Array, mid: Float64Array, margin: number): void {
+    const W = this.particles.invMass
+    const V = this.particles.v
+    const nb = this.bodies.length
+    const selfOn = this.params.selfCollision
+    const floorSep = this.params.minSeparation
+    const bodyBox = this.bodyBox
+    const edgeBox = this.edgeBox
+    const edgeBoxSelf = this.edgeBoxSelf
 
-  /** Relative normal velocity of a prospective contact, recorded for restitution. */
-  private preVn(A: SoftBody, pi: number, B: SoftBody | null, t: number, w0: number, w1: number, w2: number, nx: number, ny: number): number {
-    let vx = A.v[pi * 2]
-    let vy = A.v[pi * 2 + 1]
-    if (B) {
-      const j0 = this.triIdx[t * 3], j1 = this.triIdx[t * 3 + 1], j2 = this.triIdx[t * 3 + 2]
-      vx -= B.v[j0 * 2] * w0 + B.v[j1 * 2] * w1 + B.v[j2 * 2] * w2
-      vy -= B.v[j0 * 2 + 1] * w0 + B.v[j1 * 2 + 1] * w1 + B.v[j2 * 2 + 1] * w2
-    }
-    return vx * nx + vy * ny
-  }
-
-  /** Particle-vs-triangle contact, with the particle taken from triangle `ta`. */
-  private emitVertexContacts(ta: number, tb: number, A: Float64Array, B: Float64Array): boolean {
-    const bodyA = this.bodies[this.triBody[ta]]
-    const bodyB = this.bodies[this.triBody[tb]]
-    let emitted = false
-
-    for (let k = 0; k < 3; k++) {
-      const pi = this.triIdx[ta * 3 + k]
-      if (bodyA.invMass[pi] === 0) continue
-      // Motion of this particle relative to the triangle over the substep. It
-      // tells the exit test which face the particle actually came in through.
-      const pv = pi * 2
-      let mvx = bodyA.x[pv] - bodyA.prev[pv]
-      let mvy = bodyA.x[pv + 1] - bodyA.prev[pv + 1]
-      const j0 = this.triIdx[tb * 3], j1 = this.triIdx[tb * 3 + 1], j2 = this.triIdx[tb * 3 + 2]
-      mvx -= ((bodyB.x[j0 * 2] - bodyB.prev[j0 * 2]) +
-              (bodyB.x[j1 * 2] - bodyB.prev[j1 * 2]) +
-              (bodyB.x[j2 * 2] - bodyB.prev[j2 * 2])) / 3
-      mvy -= ((bodyB.x[j0 * 2 + 1] - bodyB.prev[j0 * 2 + 1]) +
-              (bodyB.x[j1 * 2 + 1] - bodyB.prev[j1 * 2 + 1]) +
-              (bodyB.x[j2 * 2 + 1] - bodyB.prev[j2 * 2 + 1])) / 3
-
-      const hit = pointInTriangle(
-        A[k * 2], A[k * 2 + 1],
-        B[0], B[1], B[2], B[3], B[4], B[5],
-        mvx, mvy, this.triBoundary[tb],
-      )
-      if (!hit.hit) continue
-
-      const c = this.nextContact()
-      c.bi = this.triBody[ta]
-      c.pi = pi
-      c.bj = this.triBody[tb]
-      c.t0 = this.triIdx[tb * 3]
-      c.t1 = this.triIdx[tb * 3 + 1]
-      c.t2 = this.triIdx[tb * 3 + 2]
-      c.w0 = hit.w0; c.w1 = hit.w1; c.w2 = hit.w2
-      c.nx = hit.nx; c.ny = hit.ny
-      c.depth = hit.depth
-      c.preVn = this.preVn(bodyA, pi, bodyB, tb, hit.w0, hit.w1, hit.w2, hit.nx, hit.ny)
-      emitted = true
-    }
-    return emitted
-  }
-
-  private narrowPhase(): void {
-    this.contactCount = 0
-
-    const pairs = this.broad.pairs
-    for (let p = 0; p < pairs.length; p += 2) {
-      const ta = pairs[p]
-      const tb = pairs[p + 1]
-      this.loadTri(ta, this.TA)
-      this.loadTri(tb, this.TB)
-      if (!triTriSAT(this.TA, this.TB, this.mtv)) continue
-
-      let any = this.emitVertexContacts(ta, tb, this.TA, this.TB)
-      any = this.emitVertexContacts(tb, ta, this.TB, this.TA) || any
-      if (any) continue
-
-      // Edge-edge crossing: the triangles overlap but neither holds a vertex of
-      // the other. Fall back to the SAT minimum translation vector, anchored at
-      // the closest point on B to A's deepest vertex.
-      let bestK = 0
-      let bestProj = Infinity
-      for (let k = 0; k < 3; k++) {
-        const proj = this.TA[k * 2] * this.mtv.nx + this.TA[k * 2 + 1] * this.mtv.ny
-        if (proj < bestProj) { bestProj = proj; bestK = k }
+    for (let bi = 0; bi < nb; bi++) {
+      const b = this.bodies[bi]
+      const g0 = b.base * 2, g1 = (b.base + b.n) * 2
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+      let mx = 0, my = 0, far = 0
+      for (let g = g0; g < g1; g += 2) {
+        const px = from[g], py = from[g + 1], qx = mid[g], qy = mid[g + 1]
+        if (px < minX) minX = px
+        if (px > maxX) maxX = px
+        if (py < minY) minY = py
+        if (py > maxY) maxY = py
+        if (qx < minX) minX = qx
+        if (qx > maxX) maxX = qx
+        if (qy < minY) minY = qy
+        if (qy > maxY) maxY = qy
+        const dx = qx - px, dy = qy - py
+        mx += dx; my += dy
+        const d2 = dx * dx + dy * dy
+        if (d2 > far) far = d2
       }
-      const pi = this.triIdx[ta * 3 + bestK]
-      const bodyA = this.bodies[this.triBody[ta]]
-      if (bodyA.invMass[pi] === 0) continue
+      mx /= b.n; my /= b.n
+      bodyBox[bi * 4] = minX; bodyBox[bi * 4 + 1] = minY
+      bodyBox[bi * 4 + 2] = maxX; bodyBox[bi * 4 + 3] = maxY
+      this.bodyFar[bi] = Math.sqrt(far)
+      this.bodyDrift[bi * 2] = mx
+      this.bodyDrift[bi * 2 + 1] = my
 
-      const px = this.TA[bestK * 2], py = this.TA[bestK * 2 + 1]
-      closestOnTriangle(px, py, this.TB[0], this.TB[1], this.TB[2], this.TB[3], this.TB[4], this.TB[5], this.near)
+      const withSelf = selfOn && !b.selfTangled
+      if (withSelf) {
+        let rel = 0
+        for (let g = g0; g < g1; g += 2) {
+          const dx = mid[g] - from[g] - mx, dy = mid[g + 1] - from[g + 1] - my
+          const d2 = dx * dx + dy * dy
+          if (d2 > rel) rel = d2
+        }
+        this.bodyFarRel[bi] = Math.sqrt(rel)
+      }
 
-      const nx = -this.mtv.nx
-      const ny = -this.mtv.ny
-      const c = this.nextContact()
-      c.bi = this.triBody[ta]
-      c.pi = pi
-      c.bj = this.triBody[tb]
-      c.t0 = this.triIdx[tb * 3]
-      c.t1 = this.triIdx[tb * 3 + 1]
-      c.t2 = this.triIdx[tb * 3 + 2]
-      c.w0 = this.near.w0; c.w1 = this.near.w1; c.w2 = this.near.w2
-      c.nx = nx; c.ny = ny
-      c.depth = this.mtv.depth
-      // Encode "separate by mtv.depth" relative to wherever the anchor sits now.
-      const ax = this.TB[0] * c.w0 + this.TB[2] * c.w1 + this.TB[4] * c.w2
-      const ay = this.TB[1] * c.w0 + this.TB[3] * c.w1 + this.TB[5] * c.w2
-      c.restSep = (px - ax) * nx + (py - ay) * ny + this.mtv.depth
-      c.preVn = this.preVn(bodyA, pi, this.bodies[this.triBody[tb]], tb, c.w0, c.w1, c.w2, nx, ny)
+      const R = this.bodyR[bi]
+      for (let e = this.edgeStart[bi], end = this.edgeStart[bi + 1]; e < end; e++) {
+        const a = this.edgeA[e] * 2, c = this.edgeB[e] * 2
+        const ax = from[a], ay = from[a + 1], cx = from[c], cy = from[c + 1]
+        const lox = ax < cx ? ax : cx, hix = ax > cx ? ax : cx
+        const loy = ay < cy ? ay : cy, hiy = ay > cy ? ay : cy
+        const ux = mid[a], uy = mid[a + 1], vx = mid[c], vy = mid[c + 1]
+        edgeBox[e * 4] = Math.min(lox, ux, vx) - R
+        edgeBox[e * 4 + 1] = Math.min(loy, uy, vy) - R
+        edgeBox[e * 4 + 2] = Math.max(hix, ux, vx) + R
+        edgeBox[e * 4 + 3] = Math.max(hiy, uy, vy) + R
+        if (withSelf) {
+          edgeBoxSelf[e * 4] = Math.min(lox, ux - mx, vx - mx) - R
+          edgeBoxSelf[e * 4 + 1] = Math.min(loy, uy - my, vy - my) - R
+          edgeBoxSelf[e * 4 + 2] = Math.max(hix, ux - mx, vx - mx) + R
+          edgeBoxSelf[e * 4 + 3] = Math.max(hiy, uy - my, vy - my) + R
+        }
+      }
     }
 
-    // Emitted last so the solver resolves walls after body-body contacts: a body
-    // may be pushed out of another body, but never out of the world.
-    this.collideBounds()
-    this.updateContactLoad()
-  }
+    for (let bi = 0; bi < nb; bi++) {
+      const A = this.bodies[bi]
+      const padV = this.bodyR[bi] + margin
 
-  private updateContactLoad(): void {
-    const n = this.particles.count
-    if (this.contactLoad.length < n) this.contactLoad = new Int32Array(n * 2)
-    this.contactLoad.fill(0, 0, n)
-    if (this.contactPush.length < n * 2) this.contactPush = new Float64Array(n * 4)
-    this.contactPush.fill(0, 0, n * 2)
-    for (let i = 0; i < this.contactCount; i++) {
-      const c = this.contactPool[i]
-      this.contactLoad[this.bodies[c.bi].base + c.pi]++
-      if (c.bj < 0) continue
-      const bb = this.bodies[c.bj].base
-      this.contactLoad[bb + c.t0]++
-      this.contactLoad[bb + c.t1]++
-      this.contactLoad[bb + c.t2]++
+      for (let bj = 0; bj < nb; bj++) {
+        const same = bi === bj
+        const B = this.bodies[bj]
+        if (same && (!selfOn || A.selfTangled)) continue
+
+        // No pair can start further apart than the two budgets and the margin.
+        const reach = same
+          ? 2 * (this.bodyFarRel[bi] + this.bodyR[bi]) + margin
+          : this.bodyFar[bi] + this.bodyFar[bj] + padV + this.bodyR[bj]
+        const boxes = same ? edgeBoxSelf : edgeBox
+        const driftX = same ? this.bodyDrift[bi * 2] : 0
+        const driftY = same ? this.bodyDrift[bi * 2 + 1] : 0
+
+        let picked = 0
+        if (same) {
+          for (let e = this.edgeStart[bj], e1 = this.edgeStart[bj + 1]; e < e1; e++) this.edgePick[picked++] = e
+        } else {
+          // Only B's edges that reach A's box can pair with any of A's particles.
+          const ax0 = bodyBox[bi * 4] - padV, ay0 = bodyBox[bi * 4 + 1] - padV
+          const ax1 = bodyBox[bi * 4 + 2] + padV, ay1 = bodyBox[bi * 4 + 3] + padV
+          const rB = this.bodyR[bj]
+          if (bodyBox[bj * 4] - rB > ax1 || bodyBox[bj * 4 + 2] + rB < ax0 ||
+              bodyBox[bj * 4 + 1] - rB > ay1 || bodyBox[bj * 4 + 3] + rB < ay0) continue
+          for (let e = this.edgeStart[bj], e1 = this.edgeStart[bj + 1]; e < e1; e++) {
+            if (edgeBox[e * 4] > ax1 || edgeBox[e * 4 + 2] < ax0 ||
+                edgeBox[e * 4 + 1] > ay1 || edgeBox[e * 4 + 3] < ay0) continue
+            this.edgePick[picked++] = e
+          }
+        }
+        if (picked === 0) continue
+
+        for (let i = 0; i < A.n; i++) {
+          const gp = A.base + i
+          const px = from[gp * 2], py = from[gp * 2 + 1]
+          const qx = mid[gp * 2] - driftX, qy = mid[gp * 2 + 1] - driftY
+          // the box this particle's path lies in
+          const lox = (px < qx ? px : qx) - padV, hix = (px > qx ? px : qx) + padV
+          const loy = (py < qy ? py : qy) - padV, hiy = (py > qy ? py : qy) + padV
+          const wp = W[gp]
+
+          for (let q = 0; q < picked; q++) {
+            const e = this.edgePick[q]
+            if (hix < boxes[e * 4] || lox > boxes[e * 4 + 2] ||
+                hiy < boxes[e * 4 + 1] || loy > boxes[e * 4 + 3]) continue
+            const ga = this.edgeA[e], gb = this.edgeB[e]
+            if (same && (gp === ga || gp === gb)) continue
+            // Nothing in this pair can move: there is nothing to solve or to check.
+            if (wp === 0 && W[ga] === 0 && W[gb] === 0) continue
+
+            const d0 = pointSegment(px, py, from[ga * 2], from[ga * 2 + 1], from[gb * 2], from[gb * 2 + 1])
+            if (!(d0 <= reach)) continue
+            const t0 = seg.t
+
+            let m = margin
+            if (same) {
+              // Parts of one outline can sit closer at rest than the margin (a
+              // notch, a thin limb). Never ask a body to hold itself further
+              // apart than half of what it was built with.
+              const la = ga - B.base, lb = gb - B.base
+              const r = pointSegment(
+                A.rest[i * 2], A.rest[i * 2 + 1],
+                B.rest[la * 2], B.rest[la * 2 + 1], B.rest[lb * 2], B.rest[lb * 2 + 1],
+              )
+              if (r * 0.5 < m) m = r * 0.5
+              // restore the scratch values for the pair itself
+              pointSegment(px, py, from[ga * 2], from[ga * 2 + 1], from[gb * 2], from[gb * 2 + 1])
+            }
+
+            const c = this.nextContact()
+            c.bi = bi; c.pi = i; c.bj = bj
+            c.ea = ga - B.base; c.eb = gb - B.base
+            c.gp = gp; c.ga = ga; c.gb = gb
+            c.t = t0
+            c.d0 = d0
+            // Above the floor a pair may close down to it. Already below it (a
+            // squeeze the solver could not resolve), it may not close at all —
+            // the sliver of slack only keeps rounding from reading as approach.
+            c.floor = d0 >= floorSep ? floorSep : d0 * 0.999999
+            c.margin = m
+            c.side = t0 > 0 && t0 < 1 ? (seg.cross > 0 ? 1 : seg.cross < 0 ? -1 : 0) : 0
+
+            if (d0 > 1e-12) {
+              c.n0x = (px - seg.qx) / d0
+              c.n0y = (py - seg.qy) / d0
+            } else {
+              const ex = from[gb * 2] - from[ga * 2], ey = from[gb * 2 + 1] - from[ga * 2 + 1]
+              const len = Math.hypot(ex, ey) || 1
+              c.n0x = ey / len
+              c.n0y = -ex / len
+            }
+            c.nx = c.n0x
+            c.ny = c.n0y
+
+            const u = 1 - t0
+            c.preVn =
+              (V[gp * 2] - V[ga * 2] * u - V[gb * 2] * t0) * c.n0x +
+              (V[gp * 2 + 1] - V[ga * 2 + 1] * u - V[gb * 2 + 1] * t0) * c.n0y
+          }
+        }
+      }
     }
   }
 
-  private collideBounds(): void {
+  /** Wall contacts for every particle that could reach a wall this substep. */
+  private findWallContacts(from: Float64Array): void {
     const { minX, maxX, minY, maxY } = this.bounds
+    const W = this.particles.invMass
+    const V = this.particles.v
+    const box = this.bodyBox
     for (let bi = 0; bi < this.bodies.length; bi++) {
       const b = this.bodies[bi]
+      // The body box was filled by findContacts and already spans the motion so far.
+      const R = this.bodyR[bi]
+      if (box[bi * 4] - R > minX && box[bi * 4 + 2] + R < maxX &&
+          box[bi * 4 + 1] - R > minY && box[bi * 4 + 3] + R < maxY) continue
+      const D = this.bodyFar[bi] + R
       for (let i = 0; i < b.n; i++) {
-        if (b.invMass[i] === 0) continue
-        const px = b.x[i * 2], py = b.x[i * 2 + 1]
-        this.wall(bi, b, i, px, py, py - minY, 0, 1, px, minY)
-        this.wall(bi, b, i, px, py, maxY - py, 0, -1, px, maxY)
-        this.wall(bi, b, i, px, py, px - minX, 1, 0, minX, py)
-        this.wall(bi, b, i, px, py, maxX - px, -1, 0, maxX, py)
+        const gp = b.base + i
+        if (W[gp] === 0) continue
+        const px = from[gp * 2], py = from[gp * 2 + 1]
+        if (py - minY <= D) this.wall(bi, i, gp, 0, 1, px, minY, V)
+        if (maxY - py <= D) this.wall(bi, i, gp, 0, -1, px, maxY, V)
+        if (px - minX <= D) this.wall(bi, i, gp, 1, 0, minX, py, V)
+        if (maxX - px <= D) this.wall(bi, i, gp, -1, 0, maxX, py, V)
       }
     }
   }
 
   private wall(
-    bi: number, b: SoftBody, i: number, _px: number, _py: number,
-    sep: number, nx: number, ny: number, ax: number, ay: number,
+    bi: number, i: number, gp: number,
+    nx: number, ny: number, ax: number, ay: number, V: Float64Array,
   ): void {
-    if (sep >= 0) return
     const c = this.nextContact()
-    c.bi = bi
-    c.pi = i
-    c.bj = -1
-    c.t0 = c.t1 = c.t2 = 0
-    c.w0 = c.w1 = c.w2 = 0
+    c.bi = bi; c.pi = i; c.bj = -1
+    c.ea = c.eb = 0
+    c.gp = gp; c.ga = c.gb = gp
+    c.t = 0
     c.ax = ax; c.ay = ay
-    c.nx = nx; c.ny = ny
-    c.depth = -sep
-    c.preVn = b.v[i * 2] * nx + b.v[i * 2 + 1] * ny
+    c.nx = c.n0x = nx
+    c.ny = c.n0y = ny
+    c.d0 = 0; c.floor = 0; c.side = 0; c.margin = 0
+    c.preVn = V[gp * 2] * nx + V[gp * 2 + 1] * ny
   }
+
+  /** Keep every particle inside the world. The box is convex, so this never lengthens a move. */
+  private clampToBounds(): void {
+    const { minX, maxX, minY, maxY } = this.bounds
+    const X = this.particles.x
+    const W = this.particles.invMass
+    for (let g = 0, n = this.particles.count; g < n; g++) {
+      if (W[g] === 0) continue
+      const px = X[g * 2], py = X[g * 2 + 1]
+      if (px < minX) X[g * 2] = minX
+      else if (px > maxX) X[g * 2] = maxX
+      if (py < minY) X[g * 2 + 1] = minY
+      else if (py > maxY) X[g * 2 + 1] = maxY
+    }
+  }
+
+  /**
+   * Hold every particle to its body's displacement budget, and replace anything
+   * non-finite. After this, the contact list is known to cover every pair that
+   * could have come close.
+   *
+   * The budget is a capsule: within `bodyR` of the straight line from where the
+   * particle started (`prev`) to where the first solver pass put it (`mid`).
+   * The line matters. A contact's whole job is often to push a particle BACK
+   * the way it came, and a budget drawn only around `mid` would forbid exactly
+   * that, leaving the particle stuck inside whatever it ran into.
+   */
+  private limitDisplacement(count: boolean): void {
+    const X = this.particles.x
+    const Q = this.particles.prev
+    const M = this.mid
+    for (let bi = 0; bi < this.bodies.length; bi++) {
+      const b = this.bodies[bi]
+      const R = this.bodyR[bi]
+      const R2 = R * R
+      for (let g = b.base * 2, end = (b.base + b.n) * 2; g < end; g += 2) {
+        const px = X[g], py = X[g + 1]
+        if (!Number.isFinite(px) || !Number.isFinite(py)) {
+          X[g] = Q[g]
+          X[g + 1] = Q[g + 1]
+          continue
+        }
+        // closest point on the segment prev → mid
+        const ex = M[g] - Q[g], ey = M[g + 1] - Q[g + 1]
+        const l2 = ex * ex + ey * ey
+        let t = l2 > 0 ? ((px - Q[g]) * ex + (py - Q[g + 1]) * ey) / l2 : 0
+        t = t < 0 ? 0 : t > 1 ? 1 : t
+        const cx = Q[g] + ex * t, cy = Q[g + 1] + ey * t
+        const dx = px - cx, dy = py - cy
+        const d2 = dx * dx + dy * dy
+        if (d2 <= R2) continue
+        const s = R / Math.sqrt(d2)
+        X[g] = cx + dx * s
+        X[g + 1] = cy + dy * s
+        if (count) this.stats.limited++
+      }
+    }
+  }
+
+  /** Is every pair in the contact list proven safe over the motion prev → x? */
+  private flagUnsafe(): boolean {
+    const X = this.particles.x
+    const Q = this.particles.prev
+    let any = false
+    for (let i = 0; i < this.contactCount; i++) {
+      const c = this.contactPool[i]
+      if (c.bj < 0) continue
+      if (safeFraction(Q, X, c.gp, c.ga, c.gb, c.floor, c.d0) < 1) {
+        if (!c.hard) { c.hard = true; this.stats.hard++ }
+        any = true
+      }
+    }
+    return any
+  }
+
+  private find(i: number): number {
+    const p = this.parent
+    while (p[i] !== i) {
+      p[i] = p[p[i]]
+      i = p[i]
+    }
+    return i
+  }
+
+  /**
+   * The last line of defence: cut motion back until every pair is proven safe.
+   *
+   * For a failing pair the continuous test reports a fraction t of the motion
+   * that IS safe. Scaling both bodies' motion by the same factor ≤ t replays a
+   * prefix of that motion, which is safe by definition. Bodies that fail
+   * together are therefore grouped and scaled together.
+   *
+   * Scaling one group changes how it moves relative to everything outside it,
+   * so the whole list is re-tested and groups merge as new failures appear.
+   * Scales only ever go down, and after a few rounds a failing group is simply
+   * stopped — a body that does not move cannot fail against another that does
+   * not move — so the loop ends with every pair safe, always.
+   *
+   * This whole-body form is used for changes made from outside the step, where
+   * the motion is a teleport or a body growing into place and its shape must
+   * survive being cut back. Inside a substep `truncate` is used instead.
+   *
+   * @returns true when anything had to be cut back
+   */
+  private truncateBodies(): boolean {
+    const X = this.particles.x
+    const Q = this.particles.prev
+    const nb = this.bodies.length
+    const n2 = this.particles.count * 2
+    if (this.disp.length < n2) this.disp = new Float64Array(n2 * 2)
+    const disp = this.disp
+    let prepared = false
+    let cut = false
+
+    for (let pass = 0; pass < nb + 8; pass++) {
+      let any = false
+      for (let i = 0; i < this.contactCount; i++) {
+        const c = this.contactPool[i]
+        if (c.bj < 0) continue
+        const t = safeFraction(Q, X, c.gp, c.ga, c.gb, c.floor, c.d0)
+        if (t >= 1) continue
+
+        if (!prepared) {
+          for (let k = 0; k < n2; k++) disp[k] = X[k] - Q[k]
+          for (let b = 0; b < nb; b++) { this.parent[b] = b; this.bodyScale[b] = 1 }
+          prepared = true
+        }
+        if (!any) { this.groupMin.fill(1); any = true }
+
+        const ra = this.find(c.bi), rb = this.find(c.bj)
+        let m = this.groupMin[ra] < this.groupMin[rb] ? this.groupMin[ra] : this.groupMin[rb]
+        if (t < m) m = t
+        if (ra !== rb) this.parent[rb] = ra
+        this.groupMin[ra] = m
+      }
+      if (!any) return cut
+      cut = true
+
+      for (let bi = 0; bi < nb; bi++) {
+        const g = this.groupMin[this.find(bi)]
+        if (g >= 1) continue
+        // Leave headroom below the proven-safe fraction, and stop outright once
+        // gentler cuts have had their chance.
+        let f = pass >= 4 ? 0 : g * 0.9
+        if (f < 1e-4) f = 0
+        const s = (this.bodyScale[bi] *= f)
+        const b = this.bodies[bi]
+        for (let k = b.base * 2, end = (b.base + b.n) * 2; k < end; k++) {
+          X[k] = s === 0 ? Q[k] : Q[k] + disp[k] * s
+        }
+      }
+    }
+    return cut
+  }
+
+  /**
+   * The last line of defence inside a substep: cut motion back, particle by
+   * particle, until every pair is proven safe.
+   *
+   * For a failing pair the continuous test reports a fraction t of the motion
+   * that IS safe. Scaling the motion of its three particles by the same factor
+   * ≤ t replays a prefix of that motion, which is safe by definition. Doing so
+   * changes how those particles move relative to their other neighbours, so the
+   * list is re-tested until a whole pass comes back clean.
+   *
+   * Scales only ever go down, and after a few rounds a failing pair's particles
+   * are simply put back where they started — three particles that have not
+   * moved cannot fail — so the loop ends with every pair safe, always. Only the
+   * particles actually in trouble are held; the rest of the body keeps moving.
+   *
+   * @returns true when anything had to be cut back
+   */
+  private truncate(): boolean {
+    const X = this.particles.x
+    const Q = this.particles.prev
+    const total = this.particles.count
+    if (this.disp.length < total * 2) this.disp = new Float64Array(total * 4)
+    if (this.pscale.length < total) this.pscale = new Float64Array(total * 2)
+    const disp = this.disp
+    const scale = this.pscale
+    let prepared = false
+
+    for (let pass = 0; pass < total + 8; pass++) {
+      let any = false
+      for (let i = 0; i < this.contactCount; i++) {
+        const c = this.contactPool[i]
+        if (c.bj < 0) continue
+        const t = safeFraction(Q, X, c.gp, c.ga, c.gb, c.floor, c.d0)
+        if (t >= 1) continue
+
+        if (!prepared) {
+          for (let k = 0, n = total * 2; k < n; k++) disp[k] = X[k] - Q[k]
+          scale.fill(1, 0, total)
+          prepared = true
+        }
+        any = true
+        // Leave headroom below the proven-safe fraction, and stop outright once
+        // gentler cuts have had their chance.
+        let f = pass >= 3 ? 0 : t * 0.9
+        if (f < 1e-3) f = 0
+        for (let k = 0; k < 3; k++) {
+          const g = k === 0 ? c.gp : k === 1 ? c.ga : c.gb
+          const s = (scale[g] *= f)
+          X[g * 2] = s === 0 ? Q[g * 2] : Q[g * 2] + disp[g * 2] * s
+          X[g * 2 + 1] = s === 0 ? Q[g * 2 + 1] : Q[g * 2 + 1] + disp[g * 2 + 1] * s
+        }
+      }
+      if (!any) return prepared
+    }
+    // Unreachable in practice: every pass above stops at least one more particle.
+    // Not moving at all is always safe.
+    X.set(Q.subarray(0, total * 2))
+    return true
+  }
+
+  // ------------------------------------------------------------- external edits
+
+  private poly(b: SoftBody, x: Float64Array): Poly {
+    return { x: x === b.x ? b.x : x.subarray(b.base * 2, (b.base + b.n) * 2), n: b.n, outline: b.outline }
+  }
+
+  private insideBounds(body: SoftBody): boolean {
+    const { minX, maxX, minY, maxY } = this.bounds
+    for (let i = 0; i < body.n; i++) {
+      const px = body.x[i * 2], py = body.x[i * 2 + 1]
+      if (!(px >= minX && px <= maxX && py >= minY && py <= maxY)) return false
+    }
+    return true
+  }
+
+  /** Is `body`, as it stands right now, clear of every other body and of itself? */
+  private placedCleanly(body: SoftBody): boolean {
+    const tol = this.params.minSeparation
+    const A = this.poly(body, body.x)
+    for (const other of this.bodies) {
+      if (other === body) continue
+      if (pairGap(A, this.poly(other, other.x), tol) < tol) return false
+    }
+    if (this.params.selfCollision && !body.selfTangled && !(selfGap(A) > 0)) return false
+    return true
+  }
+
+  /**
+   * Find a point with free space around it, as close to (cx, cy) as possible,
+   * and report how much. Used to give a body that was added on top of another a
+   * valid place to start growing from.
+   */
+  private findFreePoint(
+    cx: number, cy: number, placed: SoftBody[], need: number, out: { x: number; y: number },
+  ): number {
+    const { minX, maxX, minY, maxY } = this.bounds
+    const S = this.particles.safe
+    const polys = placed.map(b => this.poly(b, S))
+    const span = Math.max(maxX - minX, maxY - minY)
+
+    const clearance = (px: number, py: number): number => {
+      let best = Math.min(px - minX, maxX - px, py - minY, maxY - py)
+      if (best <= 0) return -1
+      for (const p of polys) {
+        if (pointInPoly(px, py, p)) return -1
+        const o = p.outline
+        for (let e = 0; e < o.length; e++) {
+          const a = o[e] * 2, b = o[(e + 1) % o.length] * 2
+          const d = pointSegment(px, py, p.x[a], p.x[a + 1], p.x[b], p.x[b + 1])
+          if (d < best) best = d
+        }
+        if (best < need) return best
+      }
+      return best
+    }
+
+    let px = Math.min(maxX, Math.max(minX, cx))
+    let py = Math.min(maxY, Math.max(minY, cy))
+    let c = clearance(px, py)
+    // A fixed low-discrepancy spiral outward, so placement is repeatable.
+    const SAMPLES = 4000
+    for (let k = 1; c < need && k <= SAMPLES; k++) {
+      const r = span * Math.sqrt(k / SAMPLES)
+      const a = k * 2.399963229728653
+      const qx = cx + Math.cos(a) * r, qy = cy + Math.sin(a) * r
+      if (qx <= minX || qx >= maxX || qy <= minY || qy >= maxY) continue
+      const q = clearance(qx, qy)
+      if (q > c) { c = q; px = qx; py = qy }
+    }
+    out.x = px
+    out.y = py
+    return c
+  }
+
+  /**
+   * Bring positions that were changed from outside the step back under the
+   * invariant.
+   *
+   * The step only guarantees what it produces itself. A body that was just
+   * added, teleported to its rest shape, or had particles written directly has
+   * a state nothing has checked. So before stepping, anything that differs from
+   * the last checked state is examined:
+   *
+   *  - If the new state is clear of everything, it is simply accepted.
+   *  - Otherwise the change is treated as a MOTION from the last checked state
+   *    and put through the same continuous test as a substep, which keeps the
+   *    part of it that is safe. A body with no checked state yet starts as a
+   *    tiny copy of itself at the nearest free point and is grown: it ends up
+   *    squeezed into the room there is, and shape matching does the rest.
+   */
+  private absorbEdits(): void {
+    const X = this.particles.x
+    const S = this.particles.safe
+    const { minX, maxX, minY, maxY } = this.bounds
+    let dirty: SoftBody[] | null = null
+
+    for (const b of this.bodies) {
+      let changed = b.fresh
+      const base2 = b.base * 2
+      if (!changed) {
+        for (let k = 0, n = b.n * 2; k < n; k++) {
+          if (b.x[k] !== S[base2 + k]) { changed = true; break }
+        }
+      }
+      if (!changed) continue
+      let lowX = Infinity, lowY = Infinity, highX = -Infinity, highY = -Infinity
+      for (let i = 0; i < b.n; i++) {
+        let px = b.x[i * 2], py = b.x[i * 2 + 1]
+        if (!Number.isFinite(px) || !Number.isFinite(py)) {
+          px = b.x[i * 2] = b.fresh ? b.rest[i * 2] : S[base2 + i * 2]
+          py = b.x[i * 2 + 1] = b.fresh ? b.rest[i * 2 + 1] : S[base2 + i * 2 + 1]
+        }
+        if (px < lowX) lowX = px
+        if (px > highX) highX = px
+        if (py < lowY) lowY = py
+        if (py > highY) highY = py
+      }
+      // A new body hanging over the edge of the world is slid back inside, whole.
+      // Clamping its particles one by one would flatten it against the wall.
+      if (b.fresh) {
+        const dx = highX - lowX > maxX - minX ? (minX + maxX - lowX - highX) / 2
+          : lowX < minX ? minX - lowX : highX > maxX ? maxX - highX : 0
+        const dy = highY - lowY > maxY - minY ? (minY + maxY - lowY - highY) / 2
+          : lowY < minY ? minY - lowY : highY > maxY ? maxY - highY : 0
+        if (dx !== 0 || dy !== 0) {
+          for (let i = 0; i < b.n; i++) { b.x[i * 2] += dx; b.x[i * 2 + 1] += dy }
+        }
+      }
+      ;(dirty ??= []).push(b)
+    }
+    if (!dirty) return
+
+    // A rest shape that crosses itself cannot be held apart from itself.
+    if (this.params.selfCollision) {
+      for (const b of dirty) {
+        if (b.fresh && !(selfGap(this.poly(b, b.x)) > 0)) b.selfTangled = true
+      }
+    }
+
+    let clean = true
+    for (const b of dirty) {
+      if (!this.insideBounds(b) || !this.placedCleanly(b)) { clean = false; break }
+    }
+
+    if (!clean) {
+      // Give every unchecked body a valid state to start from.
+      const placed = this.bodies.filter(b => !b.fresh)
+      const point = { x: 0, y: 0 }
+      const tol = this.params.minSeparation
+      let dropped: SoftBody[] | null = null
+      for (const b of dirty) {
+        if (!b.fresh) continue
+        let cx = 0, cy = 0
+        for (let i = 0; i < b.n; i++) { cx += b.x[i * 2]; cy += b.x[i * 2 + 1] }
+        cx /= b.n; cy /= b.n
+        let radius = 0
+        for (let i = 0; i < b.n; i++) radius = Math.max(radius, Math.hypot(b.x[i * 2] - cx, b.x[i * 2 + 1] - cy))
+
+        const room = this.findFreePoint(cx, cy, placed, tol * 40, point)
+        if (!(room > tol * 8)) {
+          ;(dropped ??= []).push(b)
+          continue
+        }
+        const s = radius > 0 ? Math.min(0.05, (room * 0.25) / radius) : 0
+        for (let i = 0; i < b.n; i++) {
+          S[(b.base + i) * 2] = point.x + (b.x[i * 2] - cx) * s
+          S[(b.base + i) * 2 + 1] = point.y + (b.x[i * 2 + 1] - cy) * s
+        }
+        placed.push(b)
+      }
+      if (dropped) {
+        // Nowhere to put them. Removing compacts the pool, so start over.
+        for (const b of dropped) this.remove(b)
+        this.stats.rejected += dropped.length
+        this.rebuildTopology()
+        this.absorbEdits()
+        return
+      }
+
+      const Q = this.particles.prev
+      Q.set(S.subarray(0, this.particles.count * 2))
+      for (let bi = 0; bi < this.bodies.length; bi++) {
+        const b = this.bodies[bi]
+        // The walls first: keep only as much of the move as stays inside them.
+        let inside = 1
+        for (let g = b.base * 2, end = (b.base + b.n) * 2; g < end; g += 2) {
+          const x0 = Q[g], y0 = Q[g + 1], x1 = X[g], y1 = X[g + 1]
+          if (x1 < minX) inside = Math.min(inside, (x0 - minX) / (x0 - x1))
+          else if (x1 > maxX) inside = Math.min(inside, (maxX - x0) / (x1 - x0))
+          if (y1 < minY) inside = Math.min(inside, (y0 - minY) / (y0 - y1))
+          else if (y1 > maxY) inside = Math.min(inside, (maxY - y0) / (y1 - y0))
+        }
+        if (inside < 1) {
+          inside = Math.max(0, inside)
+          for (let g = b.base * 2, end = (b.base + b.n) * 2; g < end; g++) {
+            X[g] = inside === 0 ? Q[g] : Q[g] + (X[g] - Q[g]) * inside
+          }
+        }
+        // The move is exactly from the checked state to where it now stands.
+        this.bodyR[bi] = 0
+      }
+      this.contactCount = 0
+      this.findContacts(Q, X, tol)
+      this.truncateBodies()
+    }
+
+    for (const b of dirty) {
+      if (b.fresh && !clean) {
+        // It may have been left smaller than its rest shape. Start it at the
+        // size it actually is, and let it grow from there.
+        const ratio = Math.abs(polygonArea(b.x, b.outline)) / b.restArea
+        b.growth = Math.min(1, Math.max(0.02, Math.sqrt(ratio)))
+      }
+      b.fresh = false
+      S.set(b.x, b.base * 2)
+      b.prev.set(b.x)
+    }
+  }
+
+  /**
+   * Could a body with this shape be added right now without touching anything?
+   * `clearance` is the gap to leave; it defaults to twice the contact margin.
+   */
+  canPlace(shape: Shape, clearance = this.params.contactMargin * 2): boolean {
+    const { minX, maxX, minY, maxY } = this.bounds
+    const pts = shape.points
+    for (let i = 0; i < pts.length; i += 2) {
+      if (pts[i] < minX || pts[i] > maxX || pts[i + 1] < minY || pts[i + 1] > maxY) return false
+    }
+    const A: Poly = { x: pts, n: pts.length / 2, outline: shape.outline }
+    for (const b of this.bodies) {
+      if (pairGap(A, this.poly(b, b.x), clearance) < clearance) return false
+    }
+    return true
+  }
+
+  /**
+   * Snap a body back to its rest shape, if there is room for it. A body pressed
+   * against its neighbours has nowhere to put its rest shape; it is then left
+   * exactly as it was, and shape matching keeps pulling it back as far as the
+   * neighbours allow.
+   */
+  tryResetToRest(body: SoftBody): boolean {
+    const x = Float64Array.from(body.x)
+    const v = Float64Array.from(body.v)
+    body.resetToRest()
+    if (this.insideBounds(body) && this.placedCleanly(body)) return true
+    body.x.set(x)
+    body.prev.set(x)
+    body.v.set(v)
+    body.updateAABB()
+    return false
+  }
+
+  /** Keep each body's "do not collide with yourself yet" flag current. */
+  private updateSelfTangle(): void {
+    const on = this.params.selfCollision
+    if (on) {
+      for (const b of this.bodies) {
+        // Switching self collision on finds bodies that folded while it was off.
+        // They are let alone until they have unfolded: holding a crossed outline
+        // apart from itself would lock the crossing in.
+        if (!this.lastSelfCollision || b.selfTangled) {
+          b.selfTangled = !(selfGap(this.poly(b, b.x)) > 0)
+        }
+      }
+    }
+    this.lastSelfCollision = on
+  }
+
+  // ---------------------------------------------------------------------- solve
 
   private shapeMatch(alphaSub: number): void {
     const beta = this.params.beta
     for (const b of this.bodies) {
       b.goal.fill(0)
       b.goalW.fill(0)
-      for (const cl of b.clusters) matchCluster(cl, b.x, b.mass, beta, b.goal, b.goalW)
+      for (const cl of b.clusters) matchCluster(cl, b.x, b.mass, beta, b.goal, b.goalW, b.growth)
 
       for (let i = 0; i < b.n; i++) {
         const w = b.goalW[i]
@@ -618,10 +1129,11 @@ export class World {
     const g = this.grab
     if (!g) return
     const i = g.particle
-    if (g.body.invMass[i] === 0) return
+    if (g.body.pool !== this.particles || g.body.invMass[i] === 0) return
     let dx = 0.6 * (g.x - g.body.x[i * 2])
     let dy = 0.6 * (g.y - g.body.x[i * 2 + 1])
     const d = Math.hypot(dx, dy)
+    if (!Number.isFinite(d)) return
     if (d > maxStep) {
       const s = maxStep / d
       dx *= s
@@ -631,7 +1143,7 @@ export class World {
     g.body.x[i * 2 + 1] += dy
   }
 
-  /** One full frame: broad phase once, then `substeps` XPBD substeps. */
+  /** One full frame: `substeps` XPBD substeps, each ending in a checked state. */
   step(dt: number): void {
     const p = this.params
     const substeps = Math.max(1, Math.floor(p.substeps))
@@ -644,19 +1156,42 @@ export class World {
     const alpha = Math.min(0.9999, Math.max(0, p.alpha))
     const alphaSub = 1 - Math.pow(1 - alpha, 1 / projections)
 
-    this.stats.clamped = 0
-    this.broadPhase()
+    const stats = this.stats
+    stats.clamped = stats.limited = stats.hard = stats.truncated = stats.rejected = 0
 
-    // Both limits are tied to the broad-phase cell size, which tracks triangle size.
-    const cell = this.broad.cellSize
-    const maxCorrection = cell * 2
-    const maxSpeed = cell / h
-    const cflStep = maxSpeed * h
+    if (this.topologyDirty) this.rebuildTopology()
+    this.updateSelfTangle()
+    this.absorbEdits()
+
+    for (const b of this.bodies) {
+      const dp = p.pressure - b.pressure
+      const maxP = World.PRESSURE_RATE * dt
+      b.pressure = Number.isFinite(dp) ? b.pressure + Math.max(-maxP, Math.min(maxP, dp)) : 1
+      if (b.growth < 1) b.growth = Math.min(1, b.growth + World.GROWTH_RATE * dt)
+    }
+
+    const X = this.particles.x
+    const Q = this.particles.prev
+    const V = this.particles.v
+    const W = this.particles.invMass
+    const total = this.particles.count
+    if (this.mid.length < total * 2) this.mid = new Float64Array(X.length)
+
+    // The floor must sit strictly inside the margin, or contacts have no room to work.
+    const margin = Math.max(1e-6, p.contactMargin)
+    if (!(p.minSeparation > 0)) p.minSeparation = margin * 0.1
+    if (p.minSeparation > margin * 0.5) p.minSeparation = margin * 0.5
+
+    const maxSpeed = this.cell / h
+    const cflStep = this.cell
+    const slack = this.scale * World.DISPLACEMENT_SLACK
+    const invH = 1 / h
 
     for (let s = 0; s < substeps; s++) {
       // predict
       const dampFactor = Math.max(0, 1 - p.damping * h)
-      for (const b of this.bodies) {
+      for (let bi = 0; bi < this.bodies.length; bi++) {
+        const b = this.bodies[bi]
         for (let i = 0; i < b.n; i++) {
           b.prev[i * 2] = b.x[i * 2]
           b.prev[i * 2 + 1] = b.x[i * 2 + 1]
@@ -665,17 +1200,19 @@ export class World {
             b.v[i * 2 + 1] = 0
             continue
           }
-          b.v[i * 2] *= dampFactor
-          b.v[i * 2 + 1] = b.v[i * 2 + 1] * dampFactor - p.gravity * h
-          b.x[i * 2] += b.v[i * 2] * h
-          b.x[i * 2 + 1] += b.v[i * 2 + 1] * h
+          let vx = b.v[i * 2] * dampFactor
+          let vy = b.v[i * 2 + 1] * dampFactor - p.gravity * h
+          if (!Number.isFinite(vx) || !Number.isFinite(vy)) vx = vy = 0
+          b.v[i * 2] = vx
+          b.v[i * 2 + 1] = vy
+          b.x[i * 2] += vx * h
+          b.x[i * 2 + 1] += vy * h
         }
       }
 
-      this.narrowPhase()
-
       // XPBD multipliers accumulate within a substep and start fresh in the next.
       this.distance.reset()
+      this.contactCount = 0
 
       for (let it = 0; it < iterations; it++) {
         this.shapeMatch(alphaSub)
@@ -688,64 +1225,102 @@ export class World {
           if (p.maxStretch > 0) {
             solveStretchLimits(b, p.maxStretch, p.minStretch, cflStep)
           }
-          solveArea(b.x, b.invMass, b.outline, b.restArea, p.areaStiffness, p.pressure)
+          solveArea(b.x, b.invMass, b.outline, b.restArea * b.growth * b.growth, p.areaStiffness, b.pressure)
         }
         this.solveGrab(cflStep * World.GRAB_BUDGET)
-        // Contacts last: they must win over shape matching.
-        solveContactPositions(this.bodies, this.contactPool, this.contactCount, maxCorrection, this.contactLoad, World.CONTACT_RELAXATION, this.contactPush)
-      }
 
-      const invH = 1 / h
-      for (const b of this.bodies) {
-        for (let i = 0; i < b.n; i++) {
-          if (b.invMass[i] === 0) continue
-          const g = (b.base + i) * 2
-          let vx = (b.x[i * 2] - b.prev[i * 2] - this.contactPush[g]) * invH
-          let vy = (b.x[i * 2 + 1] - b.prev[i * 2 + 1] - this.contactPush[g + 1]) * invH
-          // CFL-style speed limit: a particle that crosses more than one broad-phase
-          // cell per substep can tunnel through geometry the broad phase never paired.
-          // The same cap stops a runaway contact from compounding frame over frame.
-          // Only the velocity is clamped — rewriting the position from the clamped
-          // velocity would undo the contact resolution that produced the large Δx,
-          // pushing an escaping particle straight back out through the wall.
-          const speed = Math.hypot(vx, vy)
-          if (speed > maxSpeed) {
-            const s = maxSpeed / speed
-            vx *= s
-            vy *= s
-            this.stats.clamped++
+        if (it === 0) {
+          // The first pass has shown where each body actually wants to go this
+          // substep. Record it, and fix how far off that path anything may end
+          // up: as far again as it has already moved, plus slack for being
+          // pushed. Contacts are generated out to that reach and positions are
+          // held to it afterwards — the budget is what makes the contact list
+          // complete. Sizing it from the real motion, not from velocity alone,
+          // keeps it out of the way of joints, the grab and shape matching,
+          // which move particles that were standing still.
+          const M = this.mid
+          const { minX, maxX, minY, maxY } = this.bounds
+          for (let bi = 0; bi < this.bodies.length; bi++) {
+            const b = this.bodies[bi]
+            let far = 0
+            for (let g = b.base * 2, end = (b.base + b.n) * 2; g < end; g += 2) {
+              let mx = X[g], my = X[g + 1]
+              if (!Number.isFinite(mx) || !Number.isFinite(my)) {
+                mx = X[g] = Q[g]
+                my = X[g + 1] = Q[g + 1]
+              }
+              // The walls are known in advance: nothing will finish beyond them.
+              if (W[g >> 1] !== 0) {
+                mx = mx < minX ? minX : mx > maxX ? maxX : mx
+                my = my < minY ? minY : my > maxY ? maxY : my
+              }
+              M[g] = mx
+              M[g + 1] = my
+              const dx = mx - Q[g], dy = my - Q[g + 1]
+              const d2 = dx * dx + dy * dy
+              if (d2 > far) far = d2
+            }
+            far = Math.sqrt(far)
+            this.bodyR[bi] = World.DISPLACEMENT_GAIN * (far < cflStep ? far : cflStep) + slack
           }
-          b.v[i * 2] = vx
-          b.v[i * 2 + 1] = vy
+          this.findContacts(Q, M, margin)
+          this.findWallContacts(Q)
+        }
+        this.limitDisplacement(false)
+        // Contacts last: they must win over shape matching.
+        for (let k = 0; k < World.CONTACT_SWEEPS; k++) {
+          solveContactPositions(X, W, this.contactPool, this.contactCount, this.scale, (k & 1) === 1, 0, false, k === 0)
         }
       }
+      this.clampToBounds()
+      this.limitDisplacement(true)
 
-      solveContactVelocities(this.bodies, this.contactPool, this.contactCount, p.restitution, p.friction, h)
-    }
-
-    this.enforceBounds()
-    for (const b of this.bodies) b.updateAABB()
-  }
-
-  /**
-   * Final containment guard. The contact solver does the real work — it is what
-   * gives walls friction and restitution — but it is an iterative solver, and under
-   * a large mass ratio (something heavy resting on something very soft) a single
-   * pass can leave a particle outside. The world is a closed box, so make that an
-   * invariant rather than something the solver merely approaches.
-   */
-  private enforceBounds(): void {
-    const { minX, maxX, minY, maxY } = this.bounds
-    for (const b of this.bodies) {
-      for (let i = 0; i < b.n; i++) {
-        if (b.invMass[i] === 0) continue
-        const px = b.x[i * 2], py = b.x[i * 2 + 1]
-        if (!Number.isFinite(px) || !Number.isFinite(py)) continue
-        if (px < minX) { b.x[i * 2] = minX; if (b.v[i * 2] < 0) b.v[i * 2] = 0 }
-        else if (px > maxX) { b.x[i * 2] = maxX; if (b.v[i * 2] > 0) b.v[i * 2] = 0 }
-        if (py < minY) { b.x[i * 2 + 1] = minY; if (b.v[i * 2 + 1] < 0) b.v[i * 2 + 1] = 0 }
-        else if (py > maxY) { b.x[i * 2 + 1] = maxY; if (b.v[i * 2 + 1] > 0) b.v[i * 2 + 1] = 0 }
+      // Check the result, and make it safe if it is not. See the class comment.
+      const hardFloor = p.minSeparation * 2
+      let proven = false
+      for (let pass = 0; pass < World.RESOLVE_PASSES; pass++) {
+        if (!this.flagUnsafe()) { proven = true; break }
+        for (let k = 0; k < World.CONTACT_SWEEPS + 1; k++) {
+          solveContactPositions(X, W, this.contactPool, this.contactCount, this.scale, (k & 1) === 1, hardFloor, false, k === 0)
+          solveContactPositions(X, W, this.contactPool, this.contactCount, this.scale, false, hardFloor, true)
+        }
+        this.clampToBounds()
+        this.limitDisplacement(false)
       }
+      // Already proven safe by the last check: nothing to cut back.
+      if (!proven && this.truncate()) stats.truncated++
+
+      for (let g = 0; g < total; g++) {
+        if (W[g] === 0) continue
+        let vx = (X[g * 2] - Q[g * 2]) * invH
+        let vy = (X[g * 2 + 1] - Q[g * 2 + 1]) * invH
+        // CFL-style speed limit: nothing may cross more than one cell per substep.
+        // Only the velocity is clamped; the position is already a checked state.
+        const speed = Math.hypot(vx, vy)
+        if (speed > maxSpeed) {
+          const k = maxSpeed / speed
+          vx *= k
+          vy *= k
+          stats.clamped++
+        }
+        V[g * 2] = vx
+        V[g * 2 + 1] = vy
+      }
+
+      solveContactVelocities(V, W, this.contactPool, this.contactCount, p.restitution, p.friction, h)
     }
+
+    // What the step produced is the new checked state.
+    this.particles.safe.set(X.subarray(0, total * 2))
+
+    this.activeCount = 0
+    for (let i = 0; i < this.contactCount; i++) {
+      const c = this.contactPool[i]
+      if (c.lambdaN <= 0) continue
+      if (this.activeCount === this.active.length) this.active.push(c)
+      else this.active[this.activeCount] = c
+      this.activeCount++
+    }
+    for (const b of this.bodies) b.updateAABB()
   }
 }

@@ -81,6 +81,35 @@ export class SoftBody {
   /** per-particle pin flag; pinned particles have invMass 0 */
   readonly pinned: Uint8Array
 
+  /**
+   * True until the world has checked this body against everything else. A body
+   * is fresh from the moment it is added until the next step. See
+   * World.absorbEdits.
+   */
+  fresh = true
+  /**
+   * The outline currently crosses itself, so self collision is suspended for
+   * this body until it has unfolded. Only possible when a body folded while
+   * self collision was switched off, or was built from a crossed rest shape.
+   */
+  selfTangled = false
+
+  /**
+   * Current pressure — the body's area target as a multiple of rest area. It
+   * follows the world's `pressure` setting at a limited rate instead of jumping
+   * to it. A body is built at its rest area; asked to be 8% larger in a single
+   * substep it gets there, and that jump divided by the substep is a velocity:
+   * in a stack every box shoved the one above and the top one was thrown clear.
+   */
+  pressure = 1
+  /**
+   * Current size as a fraction of full size, for a body that was added where
+   * there was no room and had to start small. Shape matching, the area target
+   * and the edge limits all work against the rest shape scaled by this, so the
+   * body grows into place instead of bursting out to full size at once.
+   */
+  growth = 1
+
   /** body AABB, refreshed by updateAABB() */
   minX = 0; minY = 0; maxX = 0; maxY = 0
 
