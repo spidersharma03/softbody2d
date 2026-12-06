@@ -83,47 +83,89 @@
         position: fixed; inset: 0; display: grid; place-items: center; padding: 20px; overflow: auto;
         background: radial-gradient(120% 90% at 50% 0%, rgba(255, 248, 234, 0.9), rgba(243, 230, 203, 0.97));
       }
-      .book { width: min(980px, 100%); }
+      .book { width: min(1080px, 100%); }
       h1 {
-        margin: 0; font: 900 clamp(54px, 10vw, 112px)/0.86 var(--display); letter-spacing: -0.03em; color: var(--moss-deep);
+        margin: 0; font: 900 clamp(46px, 7vw, 84px)/0.86 var(--display); letter-spacing: -0.03em; color: var(--moss-deep);
         font-variation-settings: "SOFT" 100;
       }
       h1 em { display: block; font-style: italic; font-weight: 600; font-size: 0.3em; letter-spacing: 0; color: var(--carrot); margin: 10px 0 0 6px; }
-      .lede { max-width: 54ch; color: var(--soft); margin: 14px 0 26px 6px; font-size: 16px; }
-      .trail { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; position: relative; }
-      .trail::before {
-        content: ""; position: absolute; left: 6%; right: 6%; top: 46px; border-top: 3px dashed rgba(79, 138, 74, 0.35);
+      .lede { max-width: 54ch; color: var(--soft); font-size: 15px; }
+      .head { display: flex; align-items: flex-end; gap: 28px; flex-wrap: wrap; margin-bottom: 14px; }
+      .head .lede { margin: 0 0 6px; flex: 1 1 320px; }
+
+      /* ----------------------------------------------------------------- map */
+      .map {
+        position: relative; border-radius: 26px; overflow: hidden; background: #f6ecd2;
+        box-shadow: 0 3px 0 rgba(61, 47, 42, 0.16), 0 30px 50px -34px rgba(61, 47, 42, 0.8), inset 0 0 0 6px var(--paper), inset 0 0 0 8px rgba(61, 47, 42, 0.12);
+        animation: rise 0.6s cubic-bezier(0.2, 0.9, 0.3, 1.2) backwards;
       }
-      .place {
-        position: relative; border: 0; text-align: left; padding: 16px 16px 14px; border-radius: 22px; background: var(--paper);
+      .map svg { display: block; width: 100%; height: auto; }
+      .biome { transition: filter 0.5s, opacity 0.5s; }
+      .biome.locked { filter: grayscale(1) brightness(1.12); opacity: 0.32; }
+      .seg .bed { fill: none; stroke: #b9955f; stroke-width: 22; stroke-linecap: round; }
+      .seg .top { fill: none; stroke: #f0dcae; stroke-width: 15; stroke-linecap: round; }
+      .seg .mid { fill: none; stroke: #fffaf0; stroke-width: 2.5; stroke-linecap: round; stroke-dasharray: 3 13; }
+      .seg.locked .bed { stroke: rgba(61, 47, 42, 0.22); stroke-width: 4; stroke-dasharray: 2 12; }
+      .seg.locked .top, .seg.locked .mid { display: none; }
+      .seg.fresh .top { stroke-dasharray: 1; stroke-dashoffset: 1; animation: pave 1.3s 0.5s ease-out forwards; }
+      .seg.fresh .mid { opacity: 0; animation: fadein 0.4s 1.6s forwards; }
+      @keyframes pave { to { stroke-dashoffset: 0; } }
+      @keyframes fadein { to { opacity: 1; } }
+      .stop { cursor: pointer; outline: none; }
+      .stop.locked { cursor: default; }
+      .stop .hit { fill: transparent; }
+      .stop .ring { fill: none; stroke: var(--carrot); stroke-width: 4; opacity: 0; transform-box: fill-box; transform-origin: center; }
+      .stop.sel .ring { opacity: 1; animation: ring 1.6s ease-in-out infinite; }
+      @keyframes ring { 50% { transform: scale(1.18); opacity: 0.45; } }
+      .stop .dot { fill: var(--paper); stroke: var(--moss-deep); stroke-width: 4; transition: transform 0.18s cubic-bezier(0.2, 0.9, 0.3, 1.6); transform-box: fill-box; transform-origin: center; }
+      .stop:not(.locked):hover .dot, .stop:focus-visible .dot { transform: scale(1.14); }
+      .stop.done .dot { fill: var(--moss); }
+      .stop.locked .dot { fill: #efe6d0; stroke: rgba(61, 47, 42, 0.3); stroke-dasharray: 4 5; }
+      .stop .num { font: 900 19px var(--display); fill: var(--moss-deep); text-anchor: middle; }
+      .stop.done .num { fill: #fff; }
+      .stop.locked .num { fill: rgba(61, 47, 42, 0.35); }
+      .stop .name { font: 800 21px var(--display); fill: var(--moss-deep); text-anchor: middle; paint-order: stroke; stroke: #f6ecd2; stroke-width: 7px; stroke-linejoin: round; }
+      .stop.locked .name { fill: rgba(61, 47, 42, 0.4); }
+      .stop .pip { fill: #f6ecd2; stroke: rgba(61, 47, 42, 0.3); stroke-width: 1.5; }
+      .stop .pip.on { fill: var(--gold); stroke: #b8860b; }
+      .stop.locked .pips { display: none; }
+      #map-hazel { transition: transform 0.7s cubic-bezier(0.5, 0, 0.3, 1); pointer-events: none; }
+      #map-hazel .hop { animation: idle 1.8s ease-in-out infinite; transform-box: fill-box; transform-origin: 50% 100%; }
+      #map-hazel.going .hop { animation: hops 0.7s ease-out; }
+      @keyframes idle { 50% { transform: scaleY(0.94) scaleX(1.04); } }
+      @keyframes hops { 0%, 33%, 66%, 100% { transform: translateY(0) scaleY(0.9); } 16%, 50%, 83% { transform: translateY(-20px) scaleY(1.08); } }
+      .drift { animation: drift 30s linear infinite alternate; }
+      .drift.b { animation-duration: 44s; animation-direction: alternate-reverse; }
+      @keyframes drift { to { transform: translateX(70px); } }
+      .ripple { stroke-dasharray: 10 22; animation: flow 3s linear infinite; }
+      @keyframes flow { to { stroke-dashoffset: -64; } }
+
+      .below { margin-top: 18px; display: grid; grid-template-columns: minmax(280px, 380px) 1fr; gap: 26px; align-items: start; }
+      .ticket {
+        position: relative; padding: 16px 18px 16px; border-radius: 22px; background: var(--paper);
         box-shadow: 0 3px 0 rgba(61, 47, 42, 0.14), 0 22px 40px -26px rgba(61, 47, 42, 0.7);
-        transition: transform 0.18s cubic-bezier(0.2, 0.9, 0.3, 1.4);
-        animation: rise 0.6s cubic-bezier(0.2, 0.9, 0.3, 1.2) backwards; animation-delay: calc(var(--i) * 70ms);
       }
-      @keyframes rise { from { transform: translateY(26px); opacity: 0; } }
-      .place:not(.locked):hover { transform: translateY(-5px) rotate(-0.6deg); }
-      .place .sky { height: 62px; border-radius: 14px; margin-bottom: 12px; position: relative; overflow: hidden; }
-      .place .sky::after { content: ""; position: absolute; left: -10%; right: -10%; bottom: -34px; height: 60px; border-radius: 50%; background: var(--hill); }
-      .place .sky::before { content: ""; position: absolute; width: 22px; height: 22px; border-radius: 50%; background: var(--sun); top: 10px; right: 18px; box-shadow: 0 0 0 8px rgba(255, 255, 255, 0.25); }
+      .ticket .sky { height: 46px; border-radius: 12px; margin-bottom: 10px; position: relative; overflow: hidden; }
+      .ticket .sky::after { content: ""; position: absolute; left: -10%; right: -10%; bottom: -40px; height: 60px; border-radius: 50%; background: var(--hill); }
+      .ticket .sky::before { content: ""; position: absolute; width: 18px; height: 18px; border-radius: 50%; background: var(--sun); top: 8px; right: 18px; box-shadow: 0 0 0 7px rgba(255, 255, 255, 0.25); }
       .m0 .sky { background: linear-gradient(#8fd3f4, #fff1d6); --hill: #86c98c; --sun: #fff6c9; }
       .m1 .sky { background: linear-gradient(#5fb6ee, #e6f7ff); --hill: #5aa9d8; --sun: #fff; }
       .m2 .sky { background: linear-gradient(#3b3a78, #f4a57a); --hill: #3f5a6a; --sun: #ffd9a0; }
       .m3 .sky { background: linear-gradient(#f7a35c, #fff0c4); --hill: #b9c26a; --sun: #fff4d0; }
-      .place .n { font-size: 11px; letter-spacing: 0.16em; text-transform: uppercase; color: var(--soft); }
-      .place h3 { margin: 2px 0 6px; font: 800 21px/1.05 var(--display); color: var(--moss-deep); }
-      .place p { margin: 0 0 10px; font-size: 12.5px; color: var(--soft); min-height: 3.9em; font-weight: 700; }
-      .place .tally { display: flex; gap: 12px; font-size: 13px; font-weight: 900; align-items: center; }
-      .place .tally span { display: flex; align-items: center; gap: 5px; }
-      .place.locked { background: rgba(255, 248, 234, 0.5); box-shadow: none; cursor: default; }
-      .place.locked .sky { filter: grayscale(1) opacity(0.4); }
-      .place.locked h3, .place.locked p { color: rgba(61, 47, 42, 0.4); }
-      .place.next::after {
-        content: "hop in"; position: absolute; top: -10px; right: 14px; padding: 3px 10px; border-radius: 999px;
-        background: var(--carrot); color: #fff; font-size: 11px; font-weight: 900; letter-spacing: 0.08em; text-transform: uppercase;
-      }
-      .place .done { color: var(--moss); }
+      .ticket.locked .sky { filter: grayscale(1) opacity(0.4); }
+      .ticket .n { font-size: 11px; letter-spacing: 0.16em; text-transform: uppercase; color: var(--soft); }
+      .ticket .done { color: var(--moss); }
+      .ticket h3 { margin: 2px 0 4px; font: 800 26px/1.05 var(--display); color: var(--moss-deep); }
+      .ticket p { margin: 0 0 12px; font-size: 13.5px; color: var(--soft); }
+      .ticket .row { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+      .ticket .tally { display: flex; gap: 12px; font-size: 14px; font-weight: 900; align-items: center; }
+      .ticket .tally span { display: flex; align-items: center; gap: 5px; }
+      .ticket .learn { font-size: 12px; color: var(--soft); }
+      .ticket .learn b { color: var(--carrot); }
+      .ticket .go { margin-left: auto; padding: 9px 22px; font-size: 15px; }
+      .ticket .go:disabled { background: rgba(61, 47, 42, 0.15); box-shadow: none; color: rgba(61, 47, 42, 0.4); cursor: default; }
 
-      .journal { margin-top: 26px; display: grid; grid-template-columns: 220px 1fr; gap: 22px; align-items: start; }
+      .journal { display: grid; gap: 12px; }
       .journal h2 { margin: 0; font: 800 26px/1 var(--display); color: var(--moss-deep); }
       .journal .sub { color: var(--soft); font-size: 13px; margin-top: 6px; }
       .stamps { display: flex; flex-wrap: wrap; gap: 7px; }
@@ -153,7 +195,7 @@
       #touch button { width: 64px; height: 64px; border-radius: 50%; border: 0; background: rgba(255, 248, 234, 0.78); font-weight: 900; font-size: 22px; color: var(--ink); }
       #touch button.held { background: var(--carrot); color: #fff; }
       @media (pointer: coarse) { #touch { display: flex; } #tools { bottom: 100px; } kbd { display: none; } }
-      @media (max-width: 760px) { .trail { grid-template-columns: repeat(2, 1fr); } .trail::before { display: none; } .journal { grid-template-columns: 1fr; } }
+      @media (max-width: 760px) { .below { grid-template-columns: 1fr; } }
     </style>
   </head>
   <body>
@@ -183,15 +225,87 @@
 
     <div class="sheet" id="menu">
       <div class="book">
-        <h1>Hazel<em>the long hop home</em></h1>
-        <p class="lede">A soft bunny, four stretches of country, and a burrow at the end of each that wants carrots. Everything out there is made of jelly — the trees, the bridges, the river, Hazel.</p>
-        <div class="trail" id="trail"></div>
-        <div class="journal">
-          <div><h2>Field notes</h2><div class="sub" id="notes-count"></div></div>
-          <div class="stamps" id="stamps"></div>
+        <div class="head">
+          <h1>Hazel<em>the long hop home</em></h1>
+          <p class="lede">A soft bunny, one long road, and four stretches of country along it. Each ends at a burrow that wants carrots. Everything out there is made of jelly — the trees, the bridges, the river, Hazel.</p>
+        </div>
+        <div class="map">
+          <svg viewBox="0 0 1200 500" id="map" role="group" aria-label="Map of the road home">
+            <defs>
+              <radialGradient id="glow"><stop offset="0" stop-color="#ffd9a0"/><stop offset="1" stop-color="#ffd9a0" stop-opacity="0"/></radialGradient>
+              <pattern id="grain" width="7" height="7" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="0.7" fill="#3d2f2a" opacity="0.07"/></pattern>
+            </defs>
+            <rect width="1200" height="500" fill="#f6ecd2"/>
+            <path d="M0 500V455Q150 420 300 458T620 452T900 462T1200 440V500Z" fill="#ead9b2"/>
+            <path d="M0 110Q160 60 330 105T640 80T960 60T1200 85V0H0Z" fill="#fbf4e0"/>
+            <rect width="1200" height="500" fill="url(#grain)"/>
+            <g class="drift" fill="#fffaf0"><path d="M250 70a16 16 0 0 1 30-8a20 20 0 0 1 38 6a13 13 0 0 1 4 26h-70a12 12 0 0 1-2-24z"/><path d="M830 430a12 12 0 0 1 23-6a15 15 0 0 1 29 5a10 10 0 0 1 3 20h-53a9 9 0 0 1-2-19z" opacity="0.8"/></g>
+            <g class="drift b" fill="#fffaf0"><path d="M690 50a13 13 0 0 1 25-7a17 17 0 0 1 32 5a11 11 0 0 1 3 22h-58a10 10 0 0 1-2-20z"/></g>
+
+            <g class="biome" id="biome-0">
+              <path d="M40 330C60 250 190 240 270 275S350 400 290 432S90 452 50 420S25 380 40 330Z" fill="#b5e0a6"/>
+              <path d="M70 345C90 290 190 280 250 305S300 395 250 412S110 425 80 402S58 375 70 345Z" fill="#9ed69a" opacity="0.7"/>
+              <g transform="translate(96 318)"><rect x="-4" y="0" width="8" height="26" rx="3" fill="#8f6645"/><circle cy="-10" r="26" fill="#58ab48"/><circle cx="-16" cy="2" r="16" fill="#58ab48"/><circle cx="17" cy="0" r="17" fill="#7ed05f"/><circle cx="-8" cy="-12" r="4" fill="#e9503f"/><circle cx="12" cy="-2" r="4" fill="#e9503f"/><circle cx="2" cy="6" r="4" fill="#e9503f"/></g>
+              <g transform="translate(268 322)"><circle cx="-9.1" cy="2" r="9.75" fill="#58ab48"/><circle cx="9.1" cy="3" r="9.1" fill="#58ab48"/><circle r="13" cy="-3" fill="#58ab48"/></g><g transform="translate(56 408)"><circle cx="-7.0" cy="2" r="7.5" fill="#7ed05f"/><circle cx="7.0" cy="3" r="7.0" fill="#7ed05f"/><circle r="10" cy="-3" fill="#7ed05f"/></g>
+              <g transform="translate(80 395)"><path d="M0 0v9" stroke="#4f8a4a" stroke-width="2" stroke-linecap="round"/><circle r="4.2" fill="#ff9fb5"/><circle r="1.6" fill="#fff6c9"/></g><g transform="translate(118 412)"><path d="M0 0v9" stroke="#4f8a4a" stroke-width="2" stroke-linecap="round"/><circle r="4.2" fill="#fff"/><circle r="1.6" fill="#fff6c9"/></g><g transform="translate(232 300)"><path d="M0 0v9" stroke="#4f8a4a" stroke-width="2" stroke-linecap="round"/><circle r="4.2" fill="#f2b92e"/><circle r="1.6" fill="#fff6c9"/></g><g transform="translate(262 392)"><path d="M0 0v9" stroke="#4f8a4a" stroke-width="2" stroke-linecap="round"/><circle r="4.2" fill="#ff9fb5"/><circle r="1.6" fill="#fff6c9"/></g><g transform="translate(60 340)"><path d="M0 0v9" stroke="#4f8a4a" stroke-width="2" stroke-linecap="round"/><circle r="4.2" fill="#fff"/><circle r="1.6" fill="#fff6c9"/></g><g transform="translate(215 418)"><path d="M0 0v9" stroke="#4f8a4a" stroke-width="2" stroke-linecap="round"/><circle r="4.2" fill="#f2b92e"/><circle r="1.6" fill="#fff6c9"/></g><g transform="translate(140 290)"><path d="M0 0v9" stroke="#4f8a4a" stroke-width="2" stroke-linecap="round"/><circle r="4.2" fill="#ff9fb5"/><circle r="1.6" fill="#fff6c9"/></g><g transform="translate(290 345)"><path d="M0 0v9" stroke="#4f8a4a" stroke-width="2" stroke-linecap="round"/><circle r="4.2" fill="#fff"/><circle r="1.6" fill="#fff6c9"/></g>
+            </g>
+
+            <g class="biome" id="biome-1">
+              <path d="M615 -10C570 90 500 130 502 210S600 380 548 510" fill="none" stroke="#5aa9d8" stroke-width="58" stroke-linecap="round"/>
+              <path d="M615 -10C570 90 500 130 502 210S600 380 548 510" fill="none" stroke="#8fd0f4" stroke-width="46" stroke-linecap="round"/>
+              <path class="ripple" d="M603 -10C560 90 490 130 492 210S590 380 538 510" fill="none" stroke="#e6f7ff" stroke-width="3" stroke-linecap="round"/>
+              <path class="ripple" d="M626 -10C582 92 512 132 514 210S612 380 560 510" fill="none" stroke="#e6f7ff" stroke-width="2.5" stroke-linecap="round" opacity="0.7"/>
+              <ellipse cx="548" cy="100" rx="9" ry="6" fill="#4f9f57"/><ellipse cx="566" cy="382" rx="10" ry="6.5" fill="#4f9f57"/><ellipse cx="545" cy="330" rx="7" ry="4.5" fill="#74c96a"/><circle cx="568" cy="380" r="3" fill="#ff9fb5"/>
+              <g transform="translate(432 130)"><rect x="-4" y="0" width="8" height="30" rx="3" fill="#7d6248"/><path d="M-30 6C-34-30 34-30 30 6C28 26 22 30 20 8C18 30 10 32 8 10C6 34-4 34-6 10C-8 32-18 30-20 8C-22 28-28 24-30 6Z" fill="#72bd8a"/><path d="M-22-4C-22-24 22-24 22-4" fill="#8ccbb0"/></g>
+              <g stroke="#4f9f57" stroke-width="3" stroke-linecap="round"><path d="M585 250v-20M592 252v-26M599 252v-17"/><path d="M462 300v-18M469 302v-24"/></g>
+              <g fill="#7d6248"><ellipse cx="592" cy="228" rx="3" ry="6"/><ellipse cx="469" cy="276" rx="3" ry="6"/></g>
+            </g>
+
+            <g class="biome" id="biome-2">
+              <path d="M610 300C640 230 800 215 880 262S930 400 870 440S690 462 640 422S590 350 610 300Z" fill="#6a5a8e" opacity="0.28"/>
+              <path d="M650 320C670 270 790 262 846 292S880 392 836 414S704 428 668 400S638 352 650 320Z" fill="#4f5a80" opacity="0.25"/>
+              <g transform="translate(672 300) scale(0.9)"><rect x="-3" y="-4" width="6" height="12" rx="2" fill="#6b4f3f"/><path d="M0 -46 L15 -18 H-15Z" fill="#3f5a6a"/><path d="M0 -32 L19 -2 H-19Z" fill="#2f4858"/></g><g transform="translate(712 278) scale(1.1)"><rect x="-3" y="-4" width="6" height="12" rx="2" fill="#6b4f3f"/><path d="M0 -46 L15 -18 H-15Z" fill="#3f5a6a"/><path d="M0 -32 L19 -2 H-19Z" fill="#2f4858"/></g><g transform="translate(760 268) scale(0.95)"><rect x="-3" y="-4" width="6" height="12" rx="2" fill="#6b4f3f"/><path d="M0 -46 L15 -18 H-15Z" fill="#4f5a80"/><path d="M0 -32 L19 -2 H-19Z" fill="#3f5a6a"/></g><g transform="translate(808 280) scale(1.15)"><rect x="-3" y="-4" width="6" height="12" rx="2" fill="#6b4f3f"/><path d="M0 -46 L15 -18 H-15Z" fill="#3f5a6a"/><path d="M0 -32 L19 -2 H-19Z" fill="#2f4858"/></g><g transform="translate(850 304) scale(0.9)"><rect x="-3" y="-4" width="6" height="12" rx="2" fill="#6b4f3f"/><path d="M0 -46 L15 -18 H-15Z" fill="#4f5a80"/><path d="M0 -32 L19 -2 H-19Z" fill="#3f5a6a"/></g><g transform="translate(660 372) scale(1)"><rect x="-3" y="-4" width="6" height="12" rx="2" fill="#6b4f3f"/><path d="M0 -46 L15 -18 H-15Z" fill="#3f5a6a"/><path d="M0 -32 L19 -2 H-19Z" fill="#2f4858"/></g><g transform="translate(700 420) scale(0.9)"><rect x="-3" y="-4" width="6" height="12" rx="2" fill="#6b4f3f"/><path d="M0 -46 L15 -18 H-15Z" fill="#4f5a80"/><path d="M0 -32 L19 -2 H-19Z" fill="#3f5a6a"/></g><g transform="translate(838 412) scale(1.05)"><rect x="-3" y="-4" width="6" height="12" rx="2" fill="#6b4f3f"/><path d="M0 -46 L15 -18 H-15Z" fill="#3f5a6a"/><path d="M0 -32 L19 -2 H-19Z" fill="#2f4858"/></g><g transform="translate(872 366) scale(0.95)"><rect x="-3" y="-4" width="6" height="12" rx="2" fill="#6b4f3f"/><path d="M0 -46 L15 -18 H-15Z" fill="#3f5a6a"/><path d="M0 -32 L19 -2 H-19Z" fill="#2f4858"/></g><g transform="translate(628 330) scale(0.75)"><rect x="-3" y="-4" width="6" height="12" rx="2" fill="#6b4f3f"/><path d="M0 -46 L15 -18 H-15Z" fill="#4f5a80"/><path d="M0 -32 L19 -2 H-19Z" fill="#3f5a6a"/></g>
+              <g transform="translate(790 392)"><rect x="-3" y="-4" width="6" height="10" rx="2" fill="#fff6e6"/><path d="M-11-3a11 9 0 0 1 22 0z" fill="#e9503f"/><circle cx="-4" cy="-7" r="1.6" fill="#fff"/><circle cx="4" cy="-8" r="1.6" fill="#fff"/></g>
+              <g fill="#ffe9a8"><circle cx="735" cy="318" r="2.2"/><circle cx="816" cy="340" r="1.8"/><circle cx="700" cy="352" r="1.8"/><circle cx="772" cy="302" r="1.6"/></g>
+            </g>
+
+            <g class="biome" id="biome-3">
+              <circle cx="1090" cy="80" r="90" fill="url(#glow)"/>
+              <circle cx="1100" cy="72" r="20" fill="#fff4d0"/>
+              <path d="M870 268Q925 250 960 185T1040 90T1200 150V290Q1030 305 870 268Z" fill="#d9c07a"/>
+              <path d="M930 252Q1000 150 1070 130T1200 190V290Q1060 300 930 252Z" fill="#b9c26a"/>
+              <g transform="translate(1112 176)"><path d="M-17 14v-12a17 17 0 0 1 34 0v12z" fill="#54423f"/><path d="M-12 14v-11a12 12 0 0 1 24 0v11z" fill="#c98f5a"/><circle cx="6" cy="4" r="1.8" fill="#54423f"/><path d="M-22 14h44" stroke="#7fa648" stroke-width="4" stroke-linecap="round"/></g>
+              <g fill="none" stroke="#fffaf0" stroke-width="2.5" stroke-linecap="round" opacity="0.9"><path d="M930 130c22-10 40 8 26 16s-22-8-8-12"/><path d="M990 60c18-8 34 6 22 13s-18-6-6-10"/><path d="M1140 250c16-7 30 6 19 12"/></g>
+              <g stroke="#7fa648" stroke-width="2" stroke-linecap="round"><path d="M972 222v-16M1160 228v-14"/></g>
+              <g fill="#fffaf0"><circle cx="972" cy="203" r="5"/><circle cx="1160" cy="211" r="4.5"/><circle cx="985" cy="190" r="1.5"/><circle cx="995" cy="183" r="1.2"/></g>
+            </g>
+
+            <g id="map-roads"></g>
+            <g transform="translate(40 440)"><rect x="-2" y="-28" width="4" height="30" fill="#8f6645"/><path d="M-16-30h28l7 7l-7 7h-28z" fill="#fff8ea" stroke="#8f6645" stroke-width="2"/></g>
+            <g id="map-stops"></g>
+            <g id="map-hazel"><g class="hop">
+              <ellipse cx="0" cy="1" rx="13" ry="3" fill="#3d2f2a" opacity="0.18"/>
+              <circle cx="-13" cy="-10" r="5" fill="#fff" stroke="#3d2f2a" stroke-width="1.6"/>
+              <ellipse cx="2" cy="-44" rx="4" ry="11" transform="rotate(-14 2 -36)" fill="#ece2d6" stroke="#3d2f2a" stroke-width="1.6"/>
+              <ellipse cx="0" cy="-13" rx="14" ry="12.5" fill="#fffaf1" stroke="#3d2f2a" stroke-width="1.8"/>
+              <ellipse cx="11" cy="-45" rx="4" ry="11" transform="rotate(10 11 -36)" fill="#fffaf1" stroke="#3d2f2a" stroke-width="1.6"/>
+              <ellipse cx="11" cy="-44" rx="1.8" ry="7" transform="rotate(10 11 -36)" fill="#ff9fb5"/>
+              <circle cx="8" cy="-28" r="10" fill="#fffaf1" stroke="#3d2f2a" stroke-width="1.8"/>
+              <circle cx="12" cy="-30" r="1.8" fill="#3d2f2a"/><circle cx="7" cy="-25" r="2.6" fill="#ff9fb5" opacity="0.7"/>
+              <ellipse cx="6" cy="-1.5" rx="6" ry="3" fill="#fffaf1" stroke="#3d2f2a" stroke-width="1.6"/>
+            </g></g>
+            <g transform="translate(1136 436)" opacity="0.55"><circle r="24" fill="none" stroke="#3d2f2a" stroke-width="1.5" stroke-dasharray="2 5"/><path d="M0-30L6 0L0 30L-6 0Z" fill="#3d2f2a"/><path d="M-30 0L0-6L30 0L0 6Z" fill="#7d6a5c"/><path d="M0-30L6 0H-6Z" fill="#f5823a"/></g>
+          </svg>
+        </div>
+        <div class="below">
+          <div class="ticket" id="ticket"></div>
+          <div class="journal">
+            <div><h2>Field notes</h2><div class="sub" id="notes-count"></div></div>
+            <div class="stamps" id="stamps"></div>
+          </div>
         </div>
         <div class="keys">
-          <span><kbd>←</kbd><kbd>→</kbd>hop</span><span><kbd>Shift</kbd>run</span><span><kbd>Space</kbd>jump</span><span><kbd>↓</kbd>crouch</span><span><kbd>R</kbd>back to the last signpost</span><span><kbd>M</kbd><kbd>N</kbd>sound, music</span>
+          <span><kbd>←</kbd><kbd>→</kbd>hop · pick a stop</span><span><kbd>Enter</kbd>set off</span><span><kbd>Shift</kbd>run</span><span><kbd>Space</kbd>jump</span><span><kbd>↓</kbd>crouch</span><span><kbd>R</kbd>back to the last signpost</span><span><kbd>M</kbd><kbd>N</kbd>sound, music</span>
         </div>
       </div>
     </div>

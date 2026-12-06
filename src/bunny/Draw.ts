@@ -80,8 +80,11 @@ export class Draw {
     this.ctx = canvas.getContext('2d')!
   }
 
+  /** the most device pixels drawn per CSS pixel; lowered when frames come out slow */
+  maxDpr = 2
+
   resize(): void {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2)
+    const dpr = Math.min(window.devicePixelRatio || 1, this.maxDpr)
     const w = this.canvas.clientWidth, h = this.canvas.clientHeight
     this.canvas.width = Math.max(2, Math.round(w * dpr))
     this.canvas.height = Math.max(2, Math.round(h * dpr))

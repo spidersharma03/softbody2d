@@ -53,6 +53,7 @@ export interface Progress { got: Set<number>; fruit: number; sign: number }
 
 const com = { x: 0, y: 0 }
 const vel = { x: 0, y: 0 }
+const napAt = { x: 0, y: 0 }
 
 /**
  * One stretch of the world, running.
@@ -104,6 +105,9 @@ export class Region {
   private exitHold = 0
   private lockedCool = 0
   private glideTime = 0
+  /** bodies put to sleep for being far from Hazel, with the pins they had before */
+  private asleep = new Map<SoftBody, Uint8Array>()
+  private napTick = 0
 
   time = 0
   /** carrots' worth collected here, ever */
@@ -825,6 +829,35 @@ export class Region {
     }
   }
 
+  /**
+   * Only the country around Hazel is simulated. Anything further off than a screen and a bit is
+   * pinned where it stands, which makes it fixed geometry to the engine: no shape matching, no
+   * contacts between two such bodies. It gets its own pins back when she comes near again.
+   */
+  private nap(): void {
+    if (this.napTick++ % 6 !== 0) return
+    this.bunny.centre(napAt)
+    // water gets a wider berth: a river has to stay live from spring to weir or it backs up
+    if (this.water) { this.water.liveFrom = napAt.x - Region.WET; this.water.liveTo = napAt.x + Region.WET }
+    const mine = new Set(this.bunny.bodies)
+    for (const b of this.world.bodies) {
+      if (mine.has(b)) continue
+      const gap = b.minX > napAt.x ? b.minX - napAt.x : b.maxX < napAt.x ? napAt.x - b.maxX : 0
+      const pins = this.asleep.get(b)
+      if (pins) {
+        if (gap > Region.WAKE) continue
+        for (let i = 0; i < b.n; i++) if (!pins[i]) b.setPinned(i, false)
+        this.asleep.delete(b)
+      } else if (gap > Region.SLEEP && !b.isStatic) {
+        this.asleep.set(b, b.pinned.slice())
+        b.pinAll()
+      }
+    }
+  }
+  static WAKE = 19
+  static SLEEP = 23
+  static WET = 36
+
   /** Advance one fixed frame. Returns what happened, for sound and effects. */
   update(input: BunnyInput, dt: number): RegionEvent[] {
     const events: RegionEvent[] = []
@@ -844,6 +877,7 @@ export class Region {
     if (w) {
       for (const d of this.drains) w.drain(d.x0, d.y0, d.x1, d.y1)
       for (const s of this.spouts) {
+        if (s.x < w.liveFrom || s.x > w.liveTo) continue
         if (s.keep) {
           // a spring only runs while its pond is short of water; looked at a few times a second
           if (Math.floor(this.time * 4) !== Math.floor((this.time - dt) * 4)) s.low = w.countIn(s.keep.x0, s.keep.y0, s.keep.x1, s.keep.y1) < s.count
@@ -861,6 +895,7 @@ export class Region {
     if (bn.jumped) events.push(bn.jumped === 2 ? 'superjump' : 'jump')
     if (bn.thumped > 0) this.thump(bn.thumped, events)
 
+    this.nap()
     world.step(dt)
     if (w) {
       w.step(dt, world.params.gravity, world, this.rects)

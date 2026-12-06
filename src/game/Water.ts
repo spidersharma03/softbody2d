@@ -150,8 +150,20 @@ export class Water {
    * Advance the water by `dt`, in two half steps.
    * @param rects fixed or moving slabs, treated as their bounding boxes
    */
+  /**
+   * Only water between these two x values moves. The rest stays where it is and still presses on
+   * its neighbours, so the edge of the live stretch does not drain away. Off by default.
+   */
+  liveFrom = -Infinity
+  liveTo = Infinity
+  private still = new Uint8Array(0)
+
   step(dt: number, gravity: number, world: World, rects: Set<SoftBody>): void {
     if (this.n > 0) {
+      if (this.still.length < this.n) this.still = new Uint8Array(this.x.length)
+      let live = 0
+      for (let i = 0; i < this.n; i++) { const st = this.x[i] < this.liveFrom || this.x[i] > this.liveTo; this.still[i] = st ? 1 : 0; if (!st) live++ }
+      if (live === 0) { this.buoyancy(dt, gravity, world); return }
       const sub = 2
       for (let s = 0; s < sub; s++) this.substep(dt / sub, gravity, world, rects)
     }
@@ -159,7 +171,7 @@ export class Water {
   }
 
   private substep(dt: number, gravity: number, world: World, rects: Set<SoftBody>): void {
-    const { x, y, vx, vy, px, py, n } = this
+    const { x, y, vx, vy, px, py, n, still } = this
     const H = Water.H
 
     // sort into the grid (bucket cursors start at the END of each bucket)
@@ -174,6 +186,7 @@ export class Water {
     // gravity, then viscosity between approaching neighbours
     for (let i = 0; i < n; i++) vy[i] -= gravity * dt
     for (let i = 0; i < n; i++) {
+      if (still[i]) continue
       const cx = this.cellOf[i] % this.gw, cy = (this.cellOf[i] / this.gw) | 0
       for (let gy = cy; gy <= Math.min(this.gh - 1, cy + 1); gy++) {
         for (let gx = Math.max(0, cx - 1); gx <= Math.min(this.gw - 1, cx + 1); gx++) {
@@ -206,6 +219,7 @@ export class Water {
     // double-density relaxation: SPH pressure, applied as displacements
     const dt2 = dt * dt
     for (let i = 0; i < n; i++) {
+      if (still[i]) continue
       const cx = this.cellOf[i] % this.gw, cy = (this.cellOf[i] / this.gw) | 0
       let rho = 0, near = 0
       const y0 = Math.max(0, cy - 1), y1 = Math.min(this.gh - 1, cy + 1)
@@ -247,6 +261,9 @@ export class Water {
       x[i] += sx; y[i] += sy
     }
 
+    // water that is not live goes back where it was before anything else looks at it
+    for (let i = 0; i < n; i++) if (still[i]) { x[i] = px[i]; y[i] = py[i] }
+
     this.collide(dt, world, rects)
 
     // velocities from the motion
@@ -255,7 +272,7 @@ export class Water {
       let ux = (x[i] - px[i]) * inv, uy = (y[i] - py[i]) * inv
       const sp = Math.hypot(ux, uy)
       if (sp > vmax) { ux *= vmax / sp; uy *= vmax / sp; x[i] = px[i] + ux * dt; y[i] = py[i] + uy * dt }
-      if (!Number.isFinite(ux) || !Number.isFinite(uy)) { ux = uy = 0; x[i] = px[i]; y[i] = py[i] }
+      if (still[i] || !Number.isFinite(ux) || !Number.isFinite(uy)) { ux = uy = 0; x[i] = px[i]; y[i] = py[i] }
       vx[i] = ux; vy[i] = uy
     }
   }
