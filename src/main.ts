@@ -1,5 +1,5 @@
 import { SoftBody } from './core/SoftBody'
-import { World } from './core/World'
+import { DEMOS, Sandbox } from './demos/demos'
 import { biped, box, disk, lobed, regular, type Shape } from './geom/shapes'
 import { DebugDraw } from './render/DebugDraw'
 import { Renderer } from './render/Renderer'
@@ -9,8 +9,11 @@ const canvas = document.getElementById('view') as HTMLCanvasElement
 const stage = document.getElementById('stage') as HTMLDivElement
 const hud = document.getElementById('hud') as HTMLDivElement
 const controls = document.getElementById('controls') as HTMLDivElement
+const title = document.getElementById('title') as HTMLDivElement
+const list = document.getElementById('demos') as HTMLDivElement
 
-const world = new World()
+const sandbox = new Sandbox()
+const world = sandbox.world
 const renderer = new Renderer(canvas, world)
 const debug = new DebugDraw(renderer.scene, world)
 
@@ -60,71 +63,32 @@ function dropPoly(): void {
   drop((x, y) => regular(x, y, r, sides, rot))
 }
 
-/** Vertical chain of small bodies, top pinned, joined link to link. */
-function chainScene(): void {
-  world.clear()
+/** Load a demo: the world is rebuilt, the camera refitted, and the panel shown what the demo set. */
+function loadDemo(i: number): void {
+  sandbox.load(i)
   colourCursor = 0
+  clearPendingLink()
   renderer.sync()
-  const links: SoftBody[] = []
-  for (let i = 0; i < 6; i++) links.push(spawn(disk(-3, 12.5 - i * 1.7, 0.6, 14)))
-  for (let i = 0; i < links[0].n; i++) links[0].setPinned(i, true)
-  for (let i = 1; i < links.length; i++) {
-    world.addDistance(links[i - 1], 1, links[i], 1, { rest: 1.7 })
-  }
-  // A heavy weight on the end, to show the joints carrying real load. No explicit
-  // rest length: it defaults to the current separation, so the scene starts settled.
-  const weight = spawn(box(-3, 1.2, 1.8, 1.2, 4, 3))
-  world.addDistance(links[links.length - 1], 1, weight, 1)
-  renderer.sync()
+  for (const [key, set] of Object.entries(sync)) set(p[key as keyof typeof p] as number)
+  const d = sandbox.demo
+  title.innerHTML = `<small>${String(sandbox.index + 1).padStart(2, '0')} · ${d.group}</small><b>${d.name}</b><p>${d.blurb}</p>${d.hint ? `<i>${d.hint}</i>` : ''}`
+  resize()
+  list.querySelectorAll('button').forEach((el, k) => el.classList.toggle('on', k === sandbox.index))
+  list.querySelector('button.on')?.scrollIntoView({ block: 'nearest' })
+  history.replaceState(null, '', `#${sandbox.index + 1}`)
 }
-
-/** Row of boxes joined end to end, both ends pinned — a rope bridge. */
-function bridgeScene(): void {
-  world.clear()
-  colourCursor = 0
-  renderer.sync()
-  const planks: SoftBody[] = []
-  const count = 7
-  for (let i = 0; i < count; i++) {
-    planks.push(spawn(box(-7 + i * 2.3, 9, 1.9, 0.6, 4, 2)))
-  }
-  for (let i = 0; i < planks[0].n; i++) {
-    if (planks[0].x[i * 2] < -7.6) planks[0].setPinned(i, true)
-  }
-  const last = planks[count - 1]
-  for (let i = 0; i < last.n; i++) {
-    if (last.x[i * 2] > 7.4) last.setPinned(i, true)
-  }
-  for (let i = 1; i < count; i++) {
-    // join the right edge of one plank to the left edge of the next
-    const a = planks[i - 1], b = planks[i]
-    let ra = 0, lb = 0
-    for (let k = 0; k < a.n; k++) if (a.x[k * 2] > a.x[ra * 2]) ra = k
-    for (let k = 0; k < b.n; k++) if (b.x[k * 2] < b.x[lb * 2]) lb = k
-    world.addDistance(a, ra, b, lb, { rest: 0.45 })
-  }
-  spawn(disk(0, 13, 1.0, 18))
-  renderer.sync()
-}
-
-function resetScene(): void {
-  world.clear()
-  colourCursor = 0
-  spawn(disk(-4.5, 3.0, 1.3, 22))
-  spawn(biped(0, 4.2, 1.5))
-  spawn(box(4.2, 3.0, 2.4, 1.6, 5, 4))
-  spawn(regular(0, 9.0, 1.2, 6, 0.3))
-  renderer.sync()
-}
+const resetScene = () => loadDemo(sandbox.index)
 
 // --- controls -------------------------------------------------------------
 
 const p = world.params
+/** sliders that show a world setting, so a demo that changes one can move its slider */
+const sync: Record<string, (v: number) => void> = {}
 const pct = (v: number) => `${Math.round(v * 100)}%`
 
 const gShape = group(controls, 'Shape matching')
-slider(gShape, 'Stiffness α', { min: 0.02, max: 1, step: 0.01, value: p.alpha, format: pct }, v => { p.alpha = v })
-slider(gShape, 'Deformation β', { min: 0, max: 1, step: 0.01, value: p.beta, format: pct }, v => { p.beta = v })
+sync.alpha = slider(gShape, 'Stiffness α', { min: 0.02, max: 1, step: 0.01, value: p.alpha, format: pct }, v => { p.alpha = v }).set
+sync.beta = slider(gShape, 'Deformation β', { min: 0, max: 1, step: 0.01, value: p.beta, format: pct }, v => { p.beta = v }).set
 slider(
   gShape, 'Cluster size',
   { min: 0, max: 0.6, step: 0.05, value: clusterFraction, format: v => (v === 0 ? 'global' : `${Math.round(v * 100)}% of body`) },
@@ -135,8 +99,8 @@ slider(
 )
 
 const gArea = group(controls, 'Area')
-slider(gArea, 'Stiffness', { min: 0, max: 1, step: 0.01, value: p.areaStiffness, format: pct }, v => { p.areaStiffness = v })
-slider(gArea, 'Pressure', { min: 0.6, max: 1.6, step: 0.01, value: p.pressure, format: v => `${v.toFixed(2)}×` }, v => { p.pressure = v })
+sync.areaStiffness = slider(gArea, 'Stiffness', { min: 0, max: 1, step: 0.01, value: p.areaStiffness, format: pct }, v => { p.areaStiffness = v }).set
+sync.pressure = slider(gArea, 'Pressure', { min: 0.6, max: 1.6, step: 0.01, value: p.pressure, format: v => `${v.toFixed(2)}×` }, v => { p.pressure = v }).set
 
 const gJoint = group(controls, 'Joints')
 let jointCompliance = 0
@@ -147,15 +111,15 @@ slider(
 )
 
 const gContact = group(controls, 'Contacts')
-slider(gContact, 'Restitution', { min: 0, max: 0.9, step: 0.01, value: p.restitution, format: pct }, v => { p.restitution = v })
-slider(gContact, 'Friction', { min: 0, max: 1.5, step: 0.01, value: p.friction, format: v => v.toFixed(2) }, v => { p.friction = v })
+sync.restitution = slider(gContact, 'Restitution', { min: 0, max: 0.9, step: 0.01, value: p.restitution, format: pct }, v => { p.restitution = v }).set
+sync.friction = slider(gContact, 'Friction', { min: 0, max: 1.5, step: 0.01, value: p.friction, format: v => v.toFixed(2) }, v => { p.friction = v }).set
 toggle(gContact, 'Self collision', p.selfCollision, v => { p.selfCollision = v })
 
 const gSolver = group(controls, 'Solver')
-slider(gSolver, 'Substeps', { min: 1, max: 16, step: 1, value: p.substeps }, v => { p.substeps = v })
-slider(gSolver, 'Iterations', { min: 1, max: 8, step: 1, value: p.iterations }, v => { p.iterations = v })
-slider(gSolver, 'Gravity', { min: 0, max: 30, step: 0.5, value: p.gravity, format: v => v.toFixed(1) }, v => { p.gravity = v })
-slider(gSolver, 'Damping', { min: 0, max: 2, step: 0.01, value: p.damping, format: v => v.toFixed(2) }, v => { p.damping = v })
+sync.substeps = slider(gSolver, 'Substeps', { min: 1, max: 16, step: 1, value: p.substeps }, v => { p.substeps = v }).set
+sync.iterations = slider(gSolver, 'Iterations', { min: 1, max: 8, step: 1, value: p.iterations }, v => { p.iterations = v }).set
+sync.gravity = slider(gSolver, 'Gravity', { min: 0, max: 30, step: 0.5, value: p.gravity, format: v => v.toFixed(1) }, v => { p.gravity = v }).set
+sync.damping = slider(gSolver, 'Damping', { min: 0, max: 2, step: 0.01, value: p.damping, format: v => v.toFixed(2) }, v => { p.damping = v }).set
 
 const gDebug = group(controls, 'Debug draw')
 toggle(gDebug, 'Triangulation', debug.flags.triangles, v => { debug.flags.triangles = v })
@@ -171,9 +135,7 @@ buttons(gScene, [
   { label: 'Polygon', onClick: dropPoly },
   { label: 'Lumpy', onClick: dropLumpy },
   { label: 'Rest shape', onClick: () => { for (const b of world.bodies) world.tryResetToRest(b) } },
-  { label: 'Reset', onClick: resetScene },
-  { label: 'Chain', onClick: chainScene },
-  { label: 'Bridge', onClick: bridgeScene },
+  { label: 'Restart', onClick: resetScene },
 ])
 
 const gRun = group(controls, 'Run')
@@ -279,12 +241,18 @@ window.addEventListener('keydown', e => {
   else if (e.key === 'Escape') clearPendingLink()
   else if (e.key === '.') { paused = true; stepOnce = true; playButton.textContent = 'Play' }
   else if (e.key === 'r') resetScene()
+  else if (e.key === ']') loadDemo(sandbox.index + 1)
+  else if (e.key === '[') loadDemo(sandbox.index - 1)
+  sandbox.keys.add(e.key.toLowerCase())
+  if (e.key.startsWith('Arrow')) e.preventDefault()
 })
+window.addEventListener('keyup', e => sandbox.keys.delete(e.key.toLowerCase()))
+window.addEventListener('blur', () => sandbox.keys.clear())
 
 // --- loop -----------------------------------------------------------------
 
 function resize(): void {
-  renderer.resize(stage.clientWidth, stage.clientHeight)
+  renderer.resize(stage.clientWidth, stage.clientHeight, title.offsetHeight + 22, 34)
 }
 window.addEventListener('resize', resize)
 
@@ -302,7 +270,7 @@ function frame(now: number): void {
     accumulator = 0
   } else if (stepOnce) {
     const t0 = performance.now()
-    world.step(FIXED_DT)
+    sandbox.step(FIXED_DT)
     stepMs = performance.now() - t0
     stepOnce = false
   } else {
@@ -310,7 +278,7 @@ function frame(now: number): void {
     let steps = 0
     const t0 = performance.now()
     while (accumulator >= FIXED_DT && steps < 4) {
-      world.step(FIXED_DT)
+      sandbox.step(FIXED_DT)
       accumulator -= FIXED_DT
       steps++
     }
@@ -325,6 +293,7 @@ function frame(now: number): void {
     )
   }
   renderer.update()
+  renderer.setWater(sandbox.water)
   debug.update()
   renderer.render()
 
@@ -340,12 +309,31 @@ function frame(now: number): void {
     `triangles  ${tris}\n` +
     `contacts   ${world.contactTotal}\n` +
     `joints     ${world.distance.liveCount}\n` +
+    (sandbox.water ? `water      ${sandbox.water.n}\n` : '') +
     `step       ${smoothedMs.toFixed(2)} ms` +
     (now < noticeUntil ? `\n\n${notice}` : '')
 
   requestAnimationFrame(frame)
 }
 
-resetScene()
-resize()
+// the demo list, grouped
+let lastGroup = ''
+DEMOS.forEach((d, i) => {
+  if (d.group !== lastGroup) {
+    lastGroup = d.group
+    const h = document.createElement('h3')
+    h.textContent = d.group
+    list.appendChild(h)
+  }
+  const b = document.createElement('button')
+  b.innerHTML = `<span>${String(i + 1).padStart(2, '0')}</span>${d.name}`
+  b.addEventListener('click', () => { loadDemo(i); b.blur() })
+  list.appendChild(b)
+})
+document.getElementById('prev')!.addEventListener('click', () => loadDemo(sandbox.index - 1))
+document.getElementById('next')!.addEventListener('click', () => loadDemo(sandbox.index + 1))
+;(window as unknown as { sandbox: unknown }).sandbox = { load: loadDemo, host: sandbox, pause: () => { paused = true } }
+
+const wanted = Number(location.hash.slice(1))
+loadDemo(wanted >= 1 && wanted <= DEMOS.length ? wanted - 1 : 0)
 requestAnimationFrame(frame)

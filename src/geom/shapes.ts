@@ -222,3 +222,29 @@ export function blob(cx: number, cy: number, radius: number, segments = 24, wobb
   }
   return { points, outline: ring, tris: fanFromHub(0, ring) }
 }
+
+/** Any simple polygon, given as flat xy. Wound either way; it is stored counter-clockwise. */
+export function polygon(points: number[]): Shape {
+  let a = 0
+  const n = points.length / 2
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n
+    a += points[i * 2] * points[j * 2 + 1] - points[j * 2] * points[i * 2 + 1]
+  }
+  if (a >= 0) return finishOutlineOnly(points.slice())
+  const rev: number[] = []
+  for (let i = n - 1; i >= 0; i--) rev.push(points[i * 2], points[i * 2 + 1])
+  return finishOutlineOnly(rev)
+}
+
+/** The same shape turned by `angle` about (cx, cy). */
+export function rotated(shape: Shape, angle: number, cx: number, cy: number): Shape {
+  const c = Math.cos(angle), s = Math.sin(angle)
+  const points = shape.points.slice()
+  for (let i = 0; i < points.length; i += 2) {
+    const x = points[i] - cx, y = points[i + 1] - cy
+    points[i] = cx + x * c - y * s
+    points[i + 1] = cy + x * s + y * c
+  }
+  return { points, outline: shape.outline, tris: shape.tris }
+}

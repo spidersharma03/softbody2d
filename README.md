@@ -4,6 +4,11 @@ Shape matching (Müller et al. 2005) inside an XPBD substep loop, rendered with
 three.js on an orthographic camera in the XY plane. TypeScript, no physics
 dependencies.
 
+**Try it:** <https://spidersharma03.github.io/softbody2d/> has the
+[sandbox](https://spidersharma03.github.io/softbody2d/sandbox.html) and the two
+games, [Gloop](https://spidersharma03.github.io/softbody2d/game.html) and
+[Hazel](https://spidersharma03.github.io/softbody2d/bunny.html).
+
 ```bash
 npm install
 npm run dev      # http://localhost:5173
@@ -12,7 +17,9 @@ npm run stress   # explosion hunter: sweeps parameters, shapes, drags, piles
 npm run torture  # tries to force an overlap or a blow-up; audits every frame
 npm run levels   # builds and bot-plays every level of the game
 npm run bunny    # builds and bot-plays every region of the second game
+npm run demos    # runs every sandbox demo under the overlap audit
 npm run build    # typecheck + production bundle
+npm run deploy   # build, then publish dist/ to the gh-pages branch
 ```
 
 ## Gloop — the game
@@ -152,11 +159,36 @@ a hopping bot without it.
 Code is in `src/bunny/`: `Bunny.ts` the rig and gait, `Region.ts` the builders
 and rules, `regions.ts` the four regions, `Draw.ts` the renderer.
 
+## Demos
+
+The sandbox (`sandbox.html`) opens on a list of 31 demos, in the spirit of the
+Box2D testbed. Each is a small scene that shows one thing the engine does:
+
+| Group | Demos |
+| --- | --- |
+| Stacking | Pyramid, Towers, Wrecking ball, Dominoes, Concave pile, Overfill |
+| Joints | Chains, Rope bridge, Newton's cradle, Pulley, Ragdolls, Net, Catapult, Balloons |
+| Motion | Car, Muscles, Platforms, Press, Shaker |
+| Materials | Stiffness, Beams, Breathing |
+| Collision | Bullets, Galton board, Hourglass, Noodles, Layers, Billiards, Blast |
+| Water | Buoyancy, Dam break |
+
+They live in `src/demos/demos.ts` and touch no DOM, so the same scenes run in the
+browser and headless. `npm run demos` steps every one for twenty seconds under
+the independent overlap audit. A demo uses only what a game may use: it builds
+bodies and joints, and between steps it edits velocities, joint rest lengths,
+pressure targets and the velocity of fixed bodies.
+
+The stacking demos turn the extra pressure off and hold shear back (pressure 1,
+β 0.3). At the sandbox defaults a pile of boxes spreads at the base and falls
+over within half a minute; see *Known limits*.
+
 ## Controls
 
 **Drag** pulls a particle · **Shift+click** pins/unpins one · **Alt+click** two
 particles to join them with a distance constraint · **Space** pauses · **.** steps
-one frame · **r** resets. The *Chain* and *Bridge* buttons build jointed scenes.
+one frame · **r** restarts the demo · **[** and **]** step through the demos.
+`sandbox.html#12` opens demo 12.
 
 The panel exposes the stiffness knobs (α, β, cluster size), the area constraint,
 contact parameters, the solver's substep/iteration counts, and debug overlays for
@@ -385,6 +417,7 @@ src/collision/  Proximity (point/segment, continuous test), ContactSolver, Valid
 src/geom/       triangulation, shape builders
 src/render/     three.js renderer, debug overlays
 src/ui/         control panel
+src/demos/      the sandbox's demo scenes and the host that runs them
 src/game/       Gloop: levels, player controller, canvas renderer
 src/bunny/      Hazel: the jointed bunny, regions, canvas renderer
 src/test/       headless solver checks

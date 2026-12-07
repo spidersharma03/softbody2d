@@ -47,6 +47,13 @@ export class PulleySet implements ConstraintSet {
     return i
   }
 
+  /** Both ends and both wheels of every live pulley — for drawing. */
+  forEachLive(fn: (ia: number, ib: number, px: number, py: number, qx: number, qy: number) => void): void {
+    for (let i = 0; i < this.size; i++) {
+      if (this.alive[i]) fn(this.ia[i], this.ib[i], this.anchors[i * 4], this.anchors[i * 4 + 1], this.anchors[i * 4 + 2], this.anchors[i * 4 + 3])
+    }
+  }
+
   clear(): void {
     this.size = 0
     this.anchors.length = 0

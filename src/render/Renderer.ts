@@ -38,6 +38,9 @@ export class Renderer {
   private linkCap = 0
   private pending: THREE.Points
   private padding = 0.4
+  private drops: THREE.Points
+  private dropCap = 0
+  private pxPerUnit = 40
   private revision = -1
 
   constructor(canvas: HTMLCanvasElement, private world: World) {
@@ -74,6 +77,41 @@ export class Renderer {
     this.pending.position.z = 0.04
     this.pending.visible = false
     this.scene.add(this.pending)
+
+    // liquid: one round sprite per particle, drawn behind the bodies
+    const dot = document.createElement('canvas')
+    dot.width = dot.height = 32
+    const g = dot.getContext('2d')!
+    const grad = g.createRadialGradient(16, 16, 0, 16, 16, 16)
+    grad.addColorStop(0, 'rgba(255,255,255,1)')
+    grad.addColorStop(0.55, 'rgba(255,255,255,0.75)')
+    grad.addColorStop(1, 'rgba(255,255,255,0)')
+    g.fillStyle = grad
+    g.fillRect(0, 0, 32, 32)
+    this.drops = new THREE.Points(
+      Renderer.lineGeom(1),
+      new THREE.PointsMaterial({ color: 0x3f9bff, size: 12, sizeAttenuation: false, map: new THREE.CanvasTexture(dot), transparent: true, opacity: 0.6, depthTest: false }),
+    )
+    this.drops.position.z = -0.05
+    this.drops.frustumCulled = false
+    this.drops.visible = false
+    this.scene.add(this.drops)
+  }
+
+  /** Show a liquid's particles this frame, or none. */
+  setWater(w: { n: number; x: Float32Array; y: Float32Array } | null): void {
+    if (!w || w.n === 0) { this.drops.visible = false; return }
+    if (w.n > this.dropCap) {
+      this.dropCap = Math.max(w.n, this.dropCap * 2, 256)
+      this.drops.geometry.dispose()
+      this.drops.geometry = Renderer.lineGeom(this.dropCap)
+    }
+    const attr = this.drops.geometry.getAttribute('position') as THREE.BufferAttribute
+    for (let i = 0; i < w.n; i++) attr.setXYZ(i, w.x[i], w.y[i], 0)
+    attr.needsUpdate = true
+    this.drops.geometry.setDrawRange(0, w.n)
+    ;(this.drops.material as THREE.PointsMaterial).size = 0.5 * this.pxPerUnit
+    this.drops.visible = true
   }
 
   private static lineGeom(vertexCount: number): THREE.BufferGeometry {
@@ -100,6 +138,7 @@ export class Renderer {
     const d = this.world.distance
     let need = 0
     d.forEachLive(() => { need += 2 })
+    this.world.pulleys.forEachLive(() => { need += 6 })
 
     if (need > this.linkCap) {
       this.linkCap = Math.max(need, this.linkCap * 2, 32)
@@ -116,6 +155,15 @@ export class Renderer {
     let v = 0
     d.forEachLive((ia, ib) => {
       attr.setXYZ(v++, px[ia * 2], px[ia * 2 + 1], 0)
+      attr.setXYZ(v++, px[ib * 2], px[ib * 2 + 1], 0)
+    })
+    // a pulley is three straight runs: up to one wheel, across, down from the other
+    this.world.pulleys.forEachLive((ia, ib, ax, ay, bx, by) => {
+      attr.setXYZ(v++, px[ia * 2], px[ia * 2 + 1], 0)
+      attr.setXYZ(v++, ax, ay, 0)
+      attr.setXYZ(v++, ax, ay, 0)
+      attr.setXYZ(v++, bx, by, 0)
+      attr.setXYZ(v++, bx, by, 0)
       attr.setXYZ(v++, px[ib * 2], px[ib * 2 + 1], 0)
     })
     attr.needsUpdate = true
@@ -147,7 +195,7 @@ export class Renderer {
     const mesh = new THREE.Mesh(
       geom,
       new THREE.MeshBasicMaterial({
-        color: colour.clone().multiplyScalar(0.55),
+        color: colour.clone().multiplyScalar(body.isStatic ? 0.8 : 0.55),
         side: THREE.DoubleSide,
         transparent: true,
         opacity: 0.9,
@@ -213,26 +261,27 @@ export class Renderer {
     this.updateLinks()
   }
 
-  resize(width: number, height: number): void {
+  /**
+   * Fit the world's bounds in the viewport without distorting them, leaving
+   * `top` and `bottom` pixels clear for whatever is drawn over the canvas.
+   */
+  resize(width: number, height: number, top = 0, bottom = 0): void {
     this.renderer.setSize(width, height, false)
     const b = this.world.bounds
     const worldW = b.maxX - b.minX + this.padding * 2
     const worldH = b.maxY - b.minY + this.padding * 2
+    const free = Math.max(50, height - top - bottom)
+    const unit = Math.max(worldW / width, worldH / free)
     const cx = (b.minX + b.maxX) / 2
-    const cy = (b.minY + b.maxY) / 2
+    // the world sits on the bottom margin; anything spare is above it
+    const low = b.minY - this.padding - bottom * unit
 
-    // Fit the bounds inside the viewport without distorting the aspect ratio.
-    const viewAspect = width / height
-    let halfW = worldW / 2
-    let halfH = worldH / 2
-    if (viewAspect > worldW / worldH) halfW = halfH * viewAspect
-    else halfH = halfW / viewAspect
-
-    this.camera.left = cx - halfW
-    this.camera.right = cx + halfW
-    this.camera.top = cy + halfH
-    this.camera.bottom = cy - halfH
+    this.camera.left = cx - (width * unit) / 2
+    this.camera.right = cx + (width * unit) / 2
+    this.camera.bottom = low
+    this.camera.top = low + height * unit
     this.camera.updateProjectionMatrix()
+    this.pxPerUnit = this.renderer.getPixelRatio() / unit
   }
 
   /** Screen pixel → world coordinates in the z = 0 plane. */

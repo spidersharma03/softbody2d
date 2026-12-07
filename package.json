@@ -12,7 +12,9 @@
     "stress": "esbuild src/test/sweep.ts --bundle --platform=node --format=esm --outfile=node_modules/.tmp/sweep.mjs --log-level=warning && node node_modules/.tmp/sweep.mjs",
     "torture": "esbuild src/test/torture.ts --bundle --platform=node --format=esm --outfile=node_modules/.tmp/torture.mjs --log-level=warning && node node_modules/.tmp/torture.mjs",
     "levels": "esbuild src/test/levels.ts --bundle --platform=node --format=esm --outfile=node_modules/.tmp/levels.mjs --log-level=warning && node node_modules/.tmp/levels.mjs",
-    "bunny": "esbuild src/test/bunny.ts --bundle --platform=node --format=esm --outfile=node_modules/.tmp/bunny.mjs --log-level=warning && node node_modules/.tmp/bunny.mjs"
+    "bunny": "esbuild src/test/bunny.ts --bundle --platform=node --format=esm --outfile=node_modules/.tmp/bunny.mjs --log-level=warning && node node_modules/.tmp/bunny.mjs",
+    "deploy": "sh scripts/deploy.sh",
+    "demos": "esbuild src/test/demos.ts --bundle --platform=node --format=esm --outfile=node_modules/.tmp/demos.mjs --log-level=warning && node node_modules/.tmp/demos.mjs"
   },
   "dependencies": {
     "three": "^0.180.0"
