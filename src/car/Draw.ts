@@ -43,6 +43,17 @@ function mesa(x: number, seed: number): number {
   return Math.min(1, Math.max(0, (v - 0.25) * 2.2)) * 0.75 + 0.25 * v
 }
 
+/** One step of a critically damped spring from `cur` toward `target`; `time` is roughly how long it takes to arrive. */
+function damp(cur: number, target: number, vel: { v: number }, time: number, dt: number): number {
+  if (dt <= 0) return cur
+  const w = 2 / time, x = w * dt
+  const e = 1 / (1 + x + 0.48 * x * x + 0.235 * x * x * x)
+  const d = cur - target
+  const t = (vel.v + w * d) * dt
+  vel.v = (vel.v - w * t) * e
+  return target + (d + t) * e
+}
+
 export class Draw {
   readonly ctx: CanvasRenderingContext2D
   maxDpr = 2
@@ -53,6 +64,10 @@ export class Draw {
   private camY = 8
   private zoom = 1
   private scale = 30
+  /** a short, wide screen: a phone held sideways. Closer in, and the truck sits higher, clear of the thumbs. */
+  compact = false
+  private lead = 4
+  private readonly spring = { x: { v: 0 }, y: { v: 0 }, zoom: { v: 0 }, lead: { v: 0 } }
   private puffs: Puff[] = []
   private pops: Pop[] = []
   private t = 0
@@ -71,16 +86,65 @@ export class Draw {
     this.h = this.canvas.clientHeight
     this.canvas.width = Math.round(this.w * this.dpr)
     this.canvas.height = Math.round(this.h * this.dpr)
+    this.compact = this.h < 500 && this.w > this.h
   }
 
   /** Jump the camera to the truck, at the start of a run. */
   snap(stage: Stage): void {
-    stage.car.centre(this.c)
-    this.camX = this.c.x + 5
-    this.camY = this.c.y + 1.5
-    this.zoom = 1
     this.puffs.length = 0
     this.pops.length = 0
+    this.camera(stage, 0, false, true)
+  }
+
+  /**
+   * Where the camera wants to be, and one step toward it.
+   *
+   * Three things are framed, not one: the truck, the road it is about to reach,
+   * and (when it is in the air) the ground it will come down on. The view pulls
+   * back for speed, for height, and whenever the road ahead climbs or drops by
+   * more than fits. Every axis moves on a critically damped spring, so nothing
+   * overshoots and the truck's own wobble does not reach the picture.
+   */
+  private camera(stage: Stage, dt: number, title: boolean, snap = false): void {
+    const W = this.w, H = this.h, c = this.c, v = this.v
+    stage.car.centre(c)
+    stage.car.velocity(v)
+    const tall = this.compact ? 11.5 : 15.5
+    const base = W < H ? W / 21 : Math.min(W / (tall * 1.9), H / tall)
+    const speed = Math.hypot(v.x, v.y)
+    // over a hole there is no ground to hold on to: follow the truck down
+    const ground = stage.onRoad(c.x) ? stage.h(c.x) : c.y - 3
+    const height = Math.max(0, c.y - ground - 1.2)
+
+    // the road over the next stretch
+    const reach = (W / base) * 0.6
+    let gmin = ground, gmax = ground
+    for (let i = 1; i <= 7; i++) {
+      const x = c.x + (reach * i) / 7
+      if (!stage.onRoad(x)) continue
+      const g = stage.h(x)
+      if (g < gmin) gmin = g
+      if (g > gmax) gmax = g
+    }
+    const lo = Math.min(c.y - 1.4, gmin - 0.6), hi = Math.max(c.y + 1.8, gmax + 2.4)
+    const room = (H / base) * (this.compact ? 0.6 : 0.68)
+    const wantZoom = title ? 1 : 1 / (1 + Math.min(0.62, speed * 0.012 + height * 0.03 + Math.max(0, (hi - lo) / room - 1)))
+    const rise = this.compact ? 0.35 : 1.2
+    const wantY = Math.max(c.y, ground + 1.5) * 0.55 + ((lo + hi) / 2) * 0.45 + rise
+    // the truck sits left of centre, further left the faster it goes, and drifts back when it reverses
+    const share = title ? 0.1 : (this.compact ? 0.11 : 0.15) + Math.max(-8, Math.min(16, v.x)) * 0.0065
+    const wantLead = (W / (base * wantZoom)) * share
+
+    if (snap) {
+      this.zoom = wantZoom; this.lead = wantLead; this.camX = c.x + wantLead; this.camY = wantY
+      for (const s of Object.values(this.spring)) s.v = 0
+    } else {
+      this.zoom = damp(this.zoom, wantZoom, this.spring.zoom, wantZoom < this.zoom ? 0.4 : 1.1, dt)
+      this.lead = damp(this.lead, wantLead, this.spring.lead, 0.7, dt)
+      this.camX = damp(this.camX, c.x + this.lead, this.spring.x, 0.1, dt)
+      this.camY = damp(this.camY, wantY, this.spring.y, 0.3, dt)
+    }
+    this.scale = base * this.zoom
   }
 
   puff(x: number, y: number, n: number, color: string, speed = 2): void {
@@ -121,23 +185,7 @@ export class Draw {
     const ctx = this.ctx, W = this.w, H = this.h
     const th = THEMES[stage.spec.sky % THEMES.length]
     this.t += dt
-    const car = stage.car
-    car.centre(this.c)
-    car.velocity(this.v)
-
-    // --- camera: ahead of the truck, further out when it is fast or high
-    const speed = Math.hypot(this.v.x, this.v.y)
-    const base = Math.min(W / 30, H / 15.5)
-    const ground = stage.onRoad(this.c.x) ? stage.h(this.c.x) : this.c.y - 3
-    const height = Math.max(0, this.c.y - ground - 1.2)
-    const wantZoom = 1 / (1 + Math.min(0.55, speed * 0.012 + height * 0.035))
-    this.zoom += (wantZoom - this.zoom) * Math.min(1, dt * 2)
-    this.scale = base * this.zoom
-    const lead = title ? 3 : 4.5 + Math.max(-3, Math.min(5, this.v.x * 0.32))
-    const k = Math.min(1, dt * 5)
-    this.camX += (this.c.x + lead - this.camX) * k
-    const wantY = Math.max(this.c.y, ground + 1.5) + 1.2
-    this.camY += (wantY - this.camY) * Math.min(1, dt * 3.2)
+    this.camera(stage, Math.min(dt, 0.05), title)
     this.shake = Math.max(0, this.shake - dt * 1.8)
     const shakeX = (Math.random() - 0.5) * this.shake * 14, shakeY = (Math.random() - 0.5) * this.shake * 14
 

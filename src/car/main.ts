@@ -73,7 +73,7 @@ function buildMenu(): void {
     const stars = [0, 1, 2].map(k => STAR.replace('class="star"', (save.done[i] >> k) & 1 ? 'class="on"' : '')).join('')
     el.innerHTML = `<div class="no">${String(i + 1).padStart(2, '0')}</div><h3>${s.name}</h3><p>${open ? s.blurb : 'Reach the flag on the road before.'}</p>` +
       `<div class="row"><div class="stars">${stars}</div><div class="time">${save.best[i] ? save.best[i].toFixed(1) + ' s' : ''}</div></div>`
-    if (open) el.addEventListener('click', () => { audio.wake(); audio.click(); start(i) })
+    if (open) el.addEventListener('click', () => { audio.wake(); audio.click(); goFullscreen(); start(i) })
     grid.appendChild(el)
   })
   const total = save.done.reduce((a, m) => a + bits(m), 0) + bits(save.roadDone)
@@ -99,11 +99,13 @@ function start(i: number): void {
   shownDone = [false, false, false]
   lastProgress = ['', '', '']
   setMode('play')
+  dropFingers()
   document.body.classList.add('ready')
   $('h-name').innerHTML = i < 0 ? ENDLESS.name : `<small>${String(i + 1).padStart(2, '0')}</small>${STAGES[i].name}`
   $('brief-name').textContent = spec().name
-  $('brief-blurb').textContent = spec().blurb
-  $('brief-keys').innerHTML = touch ? 'Hold <b>gas</b> to go' : '<kbd>→</kbd> gas <kbd>←</kbd> brake <kbd>↑</kbd><kbd>↓</kbd> lean in the air <kbd>Space</kbd> hop'
+  $('brief-blurb').textContent = touch ? spec().blurb.replace(/\bSpace\b/g, 'Hop') : spec().blurb
+  $('brief-jobs').innerHTML = spec().tasks.map(t => `<span>${Stage.taskText(t)}</span>`).join('')
+  $('brief-keys').innerHTML = touch ? 'Right thumb <b>gas</b> and <b>brake</b> · left thumb <b>hop</b>, then slide to <b>lean</b>' : '<kbd>→</kbd> gas <kbd>←</kbd> brake <kbd>↑</kbd><kbd>↓</kbd> lean in the air <kbd>Space</kbd> hop'
   const tasks = $('tasks')
   tasks.innerHTML = ''
   for (const t of spec().tasks) {
@@ -153,18 +155,19 @@ function react(events: StageEvent[]): void {
     switch (e.kind) {
       case 'coin': audio.coin(); draw.puff(e.x, e.y, 5, '#ffe58a', 3); break
       case 'fuel': audio.fuel(); draw.pop(cx(), cy() + 2.6, 'FUEL!', '#8fe388'); break
-      case 'hop': audio.hop(); draw.puff(cx(), cy() - 1, 8, '#ffffff', 3); break
+      case 'hop': buzz(12); audio.hop(); draw.puff(cx(), cy() - 1, 8, '#ffffff', 3); break
       case 'land':
         audio.land(e.hard)
+        if (e.hard > 9) buzz(18)
         draw.puff(cx(), cy() - 1.1, Math.min(18, 4 + e.hard), '#f6e0c0', 2 + e.hard * 0.2)
         if (e.hard > 9) draw.bump(Math.min(0.5, e.hard / 40))
         if (e.air >= 1) draw.pop(cx(), cy() + 2.8, `AIR ${e.air.toFixed(1)}s`)
         break
       case 'flip': audio.flip(); draw.pop(cx(), cy() + 3.4, e.n > 1 ? `${e.n}× FLIP!` : 'FLIP!', '#ffc93c'); break
-      case 'lost': audio.lost(); draw.pop(cx() - 3, cy() + 2, 'MELON OVERBOARD', '#ff8f7a'); break
+      case 'lost': buzz(30); audio.lost(); draw.pop(cx() - 3, cy() + 2, 'MELON OVERBOARD', '#ff8f7a'); break
       case 'smash': audio.smash(); break
       case 'won': audio.win(); break
-      case 'failed': audio.fail(); draw.bump(0.3); break
+      case 'failed': buzz(70); audio.fail(); draw.bump(0.3); break
     }
   }
   events.length = 0
@@ -177,6 +180,7 @@ function finish(): void {
   let mask = before
   tasks.forEach((t, k) => { if (s.taskDone(t)) mask |= 1 << k })
   let record = false
+  const oldBest = index < 0 ? 0 : save.best[index]
   if (index < 0) {
     save.roadDone = mask
     if (s.distance > save.road) { record = save.road > 0; save.road = s.distance }
@@ -197,7 +201,7 @@ function finish(): void {
   }).join('')
   $('r-line').innerHTML = index < 0
     ? (record ? `New best! &nbsp;` : '') + `<b>${s.failReason}</b> · best ${Math.floor(save.road)} m`
-    : won ? `Time <b>${s.time.toFixed(1)} s</b>${record ? ' · new best!' : save.best[index] ? ` · best ${save.best[index].toFixed(1)} s` : ''}` : 'The jobs you had already done still count.'
+    : won ? `Time <b>${s.time.toFixed(1)} s</b>${record ? ' · new best!' : oldBest ? ` · best ${Math.min(oldBest, save.best[index]).toFixed(1)} s` : ''}` : 'The jobs you had already done still count.'
   const canNext = index >= 0 && index + 1 < STAGES.length && unlocked(index + 1)
   const next = $('r-next')
   next.style.display = won && canNext ? '' : 'none'
@@ -219,13 +223,14 @@ function finish(): void {
 // -------------------------------------------------------------------- input
 
 const keys = new Set<string>()
-const pads = { back: false, fwd: false, brake: false, gas: false, hop: false }
+/** what the thumbs are holding: `tilt` is −1 (lean back) … 1 (lean forward), and anything between */
+const pads = { tilt: 0, brake: false, gas: false, hop: false }
 let touch = matchMedia('(pointer: coarse)').matches
 document.body.classList.toggle('touch', touch)
 
 function readInput(): CarInput {
   const gas = keys.has('arrowright') || keys.has('d') || pads.gas ? 1 : keys.has('arrowleft') || keys.has('a') || pads.brake ? -1 : 0
-  const tilt = keys.has('arrowdown') || keys.has('s') || pads.fwd ? 1 : keys.has('arrowup') || keys.has('w') || pads.back ? -1 : 0
+  const tilt = keys.has('arrowdown') || keys.has('s') ? 1 : keys.has('arrowup') || keys.has('w') ? -1 : pads.tilt
   return { gas, tilt, hop: keys.has(' ') || pads.hop }
 }
 
@@ -256,16 +261,79 @@ window.addEventListener('keydown', e => {
   keys.add(k)
 })
 window.addEventListener('keyup', e => keys.delete(e.key.toLowerCase()))
-window.addEventListener('blur', () => keys.clear())
+window.addEventListener('blur', () => { keys.clear(); dropFingers() })
 
-for (const [id, name] of [['t-back', 'back'], ['t-fwd', 'fwd'], ['t-brake', 'brake'], ['t-gas', 'gas'], ['t-hop', 'hop']] as const) {
-  const el = $(id)
-  const set = (on: boolean) => (e: Event) => { e.preventDefault(); audio.wake(); pads[name] = on; el.classList.toggle('on', on) }
-  el.addEventListener('pointerdown', e => { el.setPointerCapture(e.pointerId); set(true)(e) })
-  el.addEventListener('pointerup', set(false))
-  el.addEventListener('pointercancel', set(false))
-  el.addEventListener('contextmenu', e => e.preventDefault())
+// Touch. The screen is split down the middle and each half belongs to one thumb:
+// the left hops (upper part) and leans (lower part, by how far the thumb is from
+// the middle of the rocker), the right brakes and accelerates. A thumb is read by
+// where it is, not by what it first landed on, so it can slide from brake to gas
+// or from hop down into a lean without lifting, and it does not have to hit a button.
+type Role = 'hop' | 'lean' | 'brake' | 'gas'
+const fingers = new Map<number, { left: boolean; x: number; y: number }>()
+const touchEl = $('touch'), keyEl = { hop: $('t-hop'), lean: $('t-lean'), brake: $('t-brake'), gas: $('t-gas') }
+const buzz = (ms: number) => { try { navigator.vibrate?.(ms) } catch { /* not allowed here */ } }
+
+function readFingers(): void {
+  const lean = keyEl.lean.getBoundingClientRect(), hop = keyEl.hop.getBoundingClientRect()
+  const brake = keyEl.brake.getBoundingClientRect(), gas = keyEl.gas.getBoundingClientRect()
+  const was = { hop: pads.hop, brake: pads.brake, gas: pads.gas }
+  pads.hop = pads.brake = pads.gas = false
+  let tilt = 0, leaning = false
+  for (const f of fingers.values()) {
+    let role: Role
+    if (f.left) role = f.y < (hop.bottom + lean.top) / 2 ? 'hop' : 'lean'
+    else role = f.x < (brake.right + gas.left) / 2 ? 'brake' : 'gas'
+    if (role === 'lean') {
+      leaning = true
+      const t = (f.x - (lean.left + lean.right) / 2) / (lean.width * 0.36)
+      tilt = Math.abs(t) < 0.14 ? 0 : Math.max(-1, Math.min(1, t))
+    } else pads[role] = true
+  }
+  pads.tilt = tilt
+  keyEl.hop.classList.toggle('on', pads.hop)
+  keyEl.brake.classList.toggle('on', pads.brake)
+  keyEl.gas.classList.toggle('on', pads.gas)
+  keyEl.lean.classList.toggle('on', leaning)
+  keyEl.lean.style.setProperty('--tilt', tilt.toFixed(2))
+  if ((pads.hop && !was.hop) || (pads.brake && !was.brake) || (pads.gas && !was.gas)) buzz(8)
 }
+function dropFingers(): void { fingers.clear(); readFingers() }
+
+touchEl.addEventListener('pointerdown', e => {
+  e.preventDefault()
+  audio.wake()
+  const w = window.innerWidth
+  // the strip down the middle belongs to nobody: a stray palm there does nothing
+  if (e.clientX > w * 0.46 && e.clientX < w * 0.54) return
+  try { touchEl.setPointerCapture(e.pointerId) } catch { /* already gone */ }
+  fingers.set(e.pointerId, { left: e.clientX < w / 2, x: e.clientX, y: e.clientY })
+  readFingers()
+})
+touchEl.addEventListener('pointermove', e => {
+  const f = fingers.get(e.pointerId)
+  if (!f) return
+  f.x = e.clientX; f.y = e.clientY
+  readFingers()
+})
+for (const type of ['pointerup', 'pointercancel', 'lostpointercapture'] as const) {
+  touchEl.addEventListener(type, e => { if (fingers.delete(e.pointerId)) readFingers() })
+}
+touchEl.addEventListener('contextmenu', e => e.preventDefault())
+// Safari's pinch and double-tap zoom would otherwise take the page out from under the thumbs
+for (const type of ['gesturestart', 'gesturechange', 'dblclick']) document.addEventListener(type, e => e.preventDefault())
+document.addEventListener('visibilitychange', dropFingers)
+
+/** On a phone the address bar costs a fifth of a sideways screen: take the whole screen where the browser allows it. */
+function goFullscreen(): void {
+  if (!touch || document.fullscreenElement) return
+  const root = document.documentElement
+  try {
+    root.requestFullscreen?.({ navigationUI: 'hide' })
+      ?.then(() => (screen.orientation as unknown as { lock?: (o: string) => Promise<void> }).lock?.('landscape'))
+      ?.catch(() => { /* iPhone Safari has neither: the game plays the same without */ })
+  } catch { /* same */ }
+}
+
 window.addEventListener('pointerdown', e => {
   if (e.pointerType === 'touch' && !touch) { touch = true; document.body.classList.add('touch') }
 }, { passive: true })
@@ -288,7 +356,7 @@ $('b-menu').addEventListener('click', showMenu)
 $('r-menu').addEventListener('click', showMenu)
 $('r-retry').addEventListener('click', () => start(index))
 $('r-next').addEventListener('click', () => start(index + 1))
-$('road').addEventListener('click', () => { audio.wake(); audio.click(); start(-1) })
+$('road').addEventListener('click', () => { audio.wake(); audio.click(); goFullscreen(); start(-1) })
 
 // --------------------------------------------------------------------- loop
 
@@ -349,6 +417,9 @@ function frame(now: number): void {
 }
 
 window.addEventListener('resize', () => draw.resize())
+// a phone reports its new size a moment after it has turned
+window.addEventListener('orientationchange', () => { dropFingers(); setTimeout(() => draw.resize(), 300) })
+window.visualViewport?.addEventListener('resize', () => draw.resize())
 draw.resize()
 draw.snap(stage)
 buildMenu()
@@ -356,5 +427,5 @@ buildMenu()
 const direct = location.hash.slice(1)
 if (direct === 'road') start(-1)
 else if (Number(direct) >= 1 && Number(direct) <= STAGES.length) start(Number(direct) - 1)
-;(window as unknown as { jellopy: unknown }).jellopy = { start, get stage() { return stage }, pads, save }
+;(window as unknown as { jellopy: unknown }).jellopy = { start, get stage() { return stage }, pads, save, draw }
 requestAnimationFrame(frame)

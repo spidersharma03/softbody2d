@@ -3,6 +3,9 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="theme-color" content="#1d1226" />
     <title>Jellopy — a wobbly haul</title>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -13,7 +16,7 @@
         --display: 'Bungee', 'Arial Black', sans-serif; --body: 'Figtree', system-ui, sans-serif;
       }
       * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-      html, body { margin: 0; height: 100%; overflow: hidden; background: var(--ink); color: var(--ink); font-family: var(--body); font-weight: 700; touch-action: none; user-select: none; -webkit-user-select: none; }
+      html, body { margin: 0; height: 100%; overflow: hidden; background: var(--ink); color: var(--ink); font-family: var(--body); font-weight: 700; touch-action: none; overscroll-behavior: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
       canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
       button { font: inherit; color: inherit; cursor: pointer; }
       kbd { font: 700 11px var(--body); padding: 1px 6px; border-radius: 5px; background: #0002; margin-left: 6px; }
@@ -29,7 +32,9 @@
       /* ---- heads-up display */
       #hud { position: fixed; inset: 0; pointer-events: none; padding: max(12px, env(safe-area-inset-top)) max(14px, env(safe-area-inset-right)) 0 max(14px, env(safe-area-inset-left)); display: none; }
       body.play #hud { display: block; }
+      #hud { z-index: 3; }
       #hud > * { pointer-events: auto; }
+      #tasks, #h-left, #fuel { pointer-events: none !important; }
       #h-left { position: absolute; left: max(14px, env(safe-area-inset-left)); top: max(12px, env(safe-area-inset-top)); display: flex; gap: 8px; align-items: center; }
       #h-name { padding: 6px 14px; font-family: var(--display); font-size: 15px; }
       #h-name small { font: 900 12px var(--body); opacity: .6; margin-right: 8px; }
@@ -58,19 +63,34 @@
       #brief h3 { margin: 0 0 2px; font: 400 19px var(--display); }
       #brief p { margin: 0; font-size: 14px; opacity: .75; }
       #brief .keys { margin-top: 8px; font-size: 13px; }
+      #brief-jobs { display: flex; gap: 6px 14px; justify-content: center; flex-wrap: wrap; margin-top: 8px; font-size: 13px; }
+      #brief-jobs span::before { content: '★ '; color: var(--gold); -webkit-text-stroke: 1px var(--ink); }
       @keyframes rise { from { opacity: 0; transform: translate(-50%, 14px); } }
 
-      /* ---- touch pedals */
-      #touch { position: fixed; inset: auto 0 0 0; padding: 0 max(14px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left)); display: none; justify-content: space-between; align-items: flex-end; pointer-events: none; }
-      body.play.touch #touch { display: flex; }
-      #touch .pad { display: flex; gap: 10px; align-items: flex-end; pointer-events: auto; }
-      #touch button { width: 72px; height: 72px; border-radius: 22px; background: #fff1d6d9; border: 3px solid var(--ink); box-shadow: 0 5px 0 var(--ink); font: 400 12px var(--display); display: grid; place-items: center; line-height: 1.1; }
-      #touch button.on { transform: translateY(4px); box-shadow: 0 1px 0 var(--ink); background: var(--gold); }
-      #touch #t-gas { width: 92px; height: 92px; background: #ef5b4ae6; color: var(--cream); font-size: 15px; }
-      #touch #t-hop { height: 58px; }
+      /* ---- touch: the whole screen is the controller. Left thumb hops and leans, right thumb drives.
+         The shapes drawn here only show where the zones are; a thumb does not have to land on them. */
+      #touch { position: fixed; inset: 0; z-index: 2; display: none; touch-action: none; --pad: 1; }
+      body.play.touch:not(.result) #touch { display: block; }
+      #touch > div { position: absolute; bottom: max(14px, env(safe-area-inset-bottom)); display: flex; gap: 10px; align-items: flex-end; pointer-events: none; }
+      #touch .left { left: max(14px, env(safe-area-inset-left)); flex-direction: column; align-items: stretch; }
+      #touch .right { right: max(14px, env(safe-area-inset-right)); }
+      #touch .key { border-radius: 22px; background: #fff1d68c; border: 3px solid #1d1226cc; box-shadow: 0 5px 0 #1d1226cc; font: 400 13px var(--display); color: var(--ink); display: grid; place-items: center; line-height: 1.1; transition: transform .06s, box-shadow .06s, background .06s; }
+      #touch .key.on { transform: translateY(4px); box-shadow: 0 1px 0 #1d1226cc; background: var(--gold); }
+      #t-hop { width: 164px; height: 52px; }
+      #t-lean { width: 164px; height: 72px; position: relative; grid-template-columns: 1fr 1fr; overflow: hidden; }
+      #t-lean span { font-size: 22px; opacity: .55; }
+      #t-lean small { position: absolute; left: 0; right: 0; bottom: 5px; text-align: center; font: 900 9px var(--body); letter-spacing: .14em; text-transform: uppercase; opacity: .5; }
+      #t-lean i { position: absolute; left: 50%; top: 50%; width: 42px; height: 42px; margin: -28px 0 0 -21px; border-radius: 50%; background: var(--cream); border: 3px solid var(--ink); box-shadow: 0 3px 0 var(--ink); transform: translateX(calc(var(--tilt, 0) * 52px)); transition: transform .05s; }
+      #t-lean.on i { background: var(--tomato); }
+      #t-brake { width: 88px; height: 88px; }
+      #t-gas { width: 104px; height: 118px; background: #ef5b4ab8 !important; color: var(--cream) !important; font-size: 17px !important; }
+      #t-gas.on { background: var(--tomato) !important; }
+      #turn { display: none; }
+      @media (orientation: portrait) { body.touch #turn { display: block; margin-top: 6px; font-size: 12px; color: var(--tomato); } }
 
       /* ---- overlays */
-      .overlay { position: fixed; inset: 0; display: none; overflow-y: auto; }
+      .overlay { position: fixed; inset: 0; z-index: 4; display: none; overflow-y: auto; touch-action: pan-y; -webkit-overflow-scrolling: touch; }
+      body.touch kbd { display: none; }
       body.menu #menu, body.result #result { display: block; }
       #menu { background: linear-gradient(#1d1226e0, #1d1226b0 40%, #1d1226e8); padding: clamp(18px, 4vw, 44px) clamp(14px, 4vw, 48px) 40px; }
       .wrap { max-width: 1020px; margin: 0 auto; }
@@ -152,11 +172,69 @@
         #h-name { max-width: 34vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         #h-time { min-width: 0; }
       }
-      @media (max-height: 460px) {
-        #tasks { top: max(12px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); flex-direction: row; }
-        .task span { display: none; }
-        #touch button { width: 62px; height: 62px; }
-        #touch #t-gas { width: 78px; height: 78px; }
+      /* ---- a phone held sideways: one thin row on top, everything else is road */
+      @media (max-height: 500px) and (orientation: landscape) {
+        #h-name { display: none; }
+        #h-time { padding: 4px 12px; font-size: 14px; }
+        #h-right .btn { padding: 4px 10px; min-width: 40px; }
+        #tasks { top: max(10px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); flex-direction: row; gap: 6px; }
+        .task { padding: 4px 10px 4px 6px; font-size: 12px; gap: 5px; box-shadow: 0 3px 0 var(--ink); border-width: 2.5px; }
+        .task .star { width: 17px; height: 17px; }
+        .task b { font-size: 11px; }
+        #h-left, #h-right { top: max(10px, env(safe-area-inset-top)); }
+        #h-time, #h-right .btn { box-shadow: 0 3px 0 var(--ink); border-width: 2.5px; }
+        #fuel { top: calc(max(10px, env(safe-area-inset-top)) + 38px); bottom: auto; height: 16px; width: min(280px, 36vw); }
+        #fuel span { font-size: 9px; }
+        #brief { top: calc(max(10px, env(safe-area-inset-top)) + 44px); bottom: auto; padding: 8px 18px; width: max-content; max-width: calc(100vw - 40px); }
+        #brief-jobs { flex-wrap: nowrap; white-space: nowrap; }
+        #brief h3 { font-size: 16px; }
+        #brief p, #brief .keys, #brief-jobs { font-size: 12px; margin-top: 4px; }
+
+        #menu { padding: max(12px, env(safe-area-inset-top)) max(18px, env(safe-area-inset-right)) 24px max(18px, env(safe-area-inset-left)); }
+        header.top { align-items: center; margin-bottom: 12px; flex-wrap: nowrap; }
+        header.top > div:first-child { display: flex; align-items: center; gap: 22px; min-width: 0; }
+        h1 { font-size: 40px; text-shadow: 0 3px 0 var(--tomato), 0 6px 0 #0006; }
+        .tagline { margin: 0; font-size: 12.5px; max-width: 34ch; }
+        #total { padding: 6px 14px; font-size: 16px; flex: none; }
+        #total svg { width: 20px; height: 20px; }
+        #road { grid-template-columns: 150px 1fr; margin-bottom: 12px; }
+        #road .pic { min-height: 0; }
+        #road .pic::after { width: 40px; right: 18%; top: 16%; box-shadow: 0 0 0 9px #ffd98a33; }
+        #road .txt { padding: 9px 16px; flex-direction: row; align-items: center; justify-content: flex-start; gap: 6px 18px; flex-wrap: wrap; }
+        #road h2 { font-size: 20px; }
+        #road p { font-size: 12.5px; flex: 1 1 240px; }
+        #road .best { margin: 0; font-size: 13px; }
+        #grid { grid-template-columns: repeat(auto-fill, minmax(176px, 1fr)); gap: 10px; }
+        .plate { padding: 9px 12px; gap: 3px; }
+        .plate .no { font-size: 22px; }
+        .plate h3 { font-size: 13.5px; }
+        .plate p { font-size: 11.5px; min-height: 2.5em; }
+        .plate .stars svg { width: 18px; height: 18px; }
+        .foot { margin-top: 14px; }
+        .foot span:last-child { display: none; }
+
+        #result { padding: 8px max(12px, env(safe-area-inset-right)) 8px max(12px, env(safe-area-inset-left)); }
+        #card { width: min(700px, 100%); padding: 14px 18px; display: grid; grid-template-columns: 0.8fr 1fr; grid-template-areas: 'kick tasks' 'title tasks' 'stars tasks' 'line buttons'; column-gap: 20px; align-items: center; }
+        #r-kicker { grid-area: kick; } #r-title { grid-area: title; font-size: 25px; margin: 2px 0 4px; }
+        #r-stars { grid-area: stars; margin: 8px 0 4px; } #r-stars svg { width: 46px; height: 46px; }
+        #r-tasks { grid-area: tasks; margin: 0; } #r-tasks li { padding: 6px 10px; font-size: 13px; }
+        #r-line { grid-area: line; margin: 6px 0 0; font-size: 13px; }
+        #r-buttons { grid-area: buttons; margin-top: 10px; flex-wrap: nowrap; }
+        #r-buttons .btn { padding: 8px 14px; } #r-buttons .btn.go { padding: 9px 20px; font-size: 16px; }
+      }
+      @media (orientation: portrait) {
+        body.touch #brief { top: calc(max(12px, env(safe-area-inset-top)) + 170px); bottom: auto; width: min(340px, calc(100vw - 28px)); }
+        #t-hop { width: 128px; height: 46px; } #t-lean { width: 128px; height: 64px; }
+        #t-lean i { width: 38px; height: 38px; margin: -26px 0 0 -19px; }
+        #t-brake { width: 72px; height: 76px; } #t-gas { width: 88px; height: 100px; }
+      }
+      /* a small phone: the thumbs get a little less each */
+      @media (max-height: 380px) and (orientation: landscape), (max-width: 700px) and (orientation: landscape) {
+        #t-hop { width: 140px; height: 46px; } #t-lean { width: 140px; height: 64px; }
+        #t-brake { width: 76px; height: 76px; } #t-gas { width: 90px; height: 100px; }
+        #t-lean i { width: 38px; height: 38px; margin: -26px 0 0 -19px; }
+        #tasks { left: calc(max(14px, env(safe-area-inset-left)) + 74px); transform: none; }
+        .task { padding: 4px 8px 4px 5px; }
       }
     </style>
   </head>
@@ -177,12 +255,20 @@
     <div class="sign" id="brief">
       <h3 id="brief-name"></h3>
       <p id="brief-blurb"></p>
+      <div id="brief-jobs"></div>
       <div class="keys" id="brief-keys"></div>
+      <div id="turn">Turn your phone sideways for a wider road</div>
     </div>
 
     <div id="touch">
-      <div class="pad"><button id="t-back">lean<br />back</button><button id="t-fwd">lean<br />fwd</button></div>
-      <div class="pad"><button id="t-brake">brake</button><div style="display: flex; flex-direction: column; gap: 10px; align-items: flex-end"><button id="t-hop" style="width: 92px">hop</button><button id="t-gas">gas</button></div></div>
+      <div class="left">
+        <div class="key" id="t-hop">hop</div>
+        <div class="key" id="t-lean"><span>⟲</span><span>⟳</span><i></i><small>lean</small></div>
+      </div>
+      <div class="right">
+        <div class="key" id="t-brake">brake</div>
+        <div class="key" id="t-gas">gas</div>
+      </div>
     </div>
 
     <div class="overlay" id="menu">
