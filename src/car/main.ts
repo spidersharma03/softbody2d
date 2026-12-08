@@ -323,19 +323,42 @@ touchEl.addEventListener('contextmenu', e => e.preventDefault())
 for (const type of ['gesturestart', 'gesturechange', 'dblclick']) document.addEventListener(type, e => e.preventDefault())
 document.addEventListener('visibilitychange', dropFingers)
 
-/** On a phone the address bar costs a fifth of a sideways screen: take the whole screen where the browser allows it. */
-function goFullscreen(): void {
-  if (!touch || document.fullscreenElement) return
-  const root = document.documentElement
+// Full screen. Android and desktop browsers can be asked for it; Safari on an
+// iPhone cannot, and there the only way to lose the browser's bars is to open
+// the page from the home screen, so the same button explains how.
+type FsRoot = HTMLElement & { webkitRequestFullscreen?: () => void }
+type FsDoc = Document & { webkitFullscreenElement?: Element; webkitExitFullscreen?: () => void }
+const fsRoot = document.documentElement as FsRoot, fsDoc = document as FsDoc
+const fsApi = !!(fsRoot.requestFullscreen || fsRoot.webkitRequestFullscreen)
+const standalone = (navigator as Navigator & { standalone?: boolean }).standalone === true || matchMedia('(display-mode: standalone), (display-mode: fullscreen)').matches
+const isFull = () => !!(document.fullscreenElement || fsDoc.webkitFullscreenElement)
+function showFull(): void {
+  document.body.classList.toggle('can-full', !standalone && !isFull() && (fsApi || touch))
+}
+function enterFullscreen(): void {
+  if (isFull() || standalone) return
   try {
-    root.requestFullscreen?.({ navigationUI: 'hide' })
-      ?.then(() => (screen.orientation as unknown as { lock?: (o: string) => Promise<void> }).lock?.('landscape'))
-      ?.catch(() => { /* iPhone Safari has neither: the game plays the same without */ })
+    if (fsRoot.requestFullscreen) {
+      fsRoot.requestFullscreen({ navigationUI: 'hide' })
+        .then(() => (screen.orientation as unknown as { lock?: (o: string) => Promise<void> }).lock?.('landscape'))
+        .catch(() => { /* refused: the game plays the same without */ })
+    } else fsRoot.webkitRequestFullscreen?.()
   } catch { /* same */ }
 }
+/** Starting a road on a phone takes the whole screen without being asked. */
+function goFullscreen(): void { if (touch && fsApi) enterFullscreen() }
+function fullButton(): void {
+  audio.wake()
+  if (fsApi) enterFullscreen()
+  else document.body.classList.add('howto')
+}
+$('h-full').addEventListener('click', fullButton)
+$('m-full').addEventListener('click', fullButton)
+$('howto-ok').addEventListener('click', () => document.body.classList.remove('howto'))
+for (const type of ['fullscreenchange', 'webkitfullscreenchange']) document.addEventListener(type, () => { showFull(); draw.resize() })
 
 window.addEventListener('pointerdown', e => {
-  if (e.pointerType === 'touch' && !touch) { touch = true; document.body.classList.add('touch') }
+  if (e.pointerType === 'touch' && !touch) { touch = true; document.body.classList.add('touch'); showFull() }
 }, { passive: true })
 
 function toggleSound(): void {
@@ -350,6 +373,7 @@ function showSound(): void {
   $('b-sound-icon').textContent = audio.muted ? '×' : '♪'
 }
 showSound()
+showFull()
 $('b-sound').addEventListener('click', toggleSound)
 $('b-retry').addEventListener('click', () => start(index))
 $('b-menu').addEventListener('click', showMenu)
