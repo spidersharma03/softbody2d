@@ -3,8 +3,8 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>softbody2d — a 2D soft-body engine, a sandbox and two games</title>
-    <meta name="description" content="A 2D soft-body physics engine for the browser: shape matching in an XPBD loop with continuous collision. Try the 31-demo sandbox and two games built on it." />
+    <title>softbody2d — a 2D soft-body engine, a sandbox and three games</title>
+    <meta name="description" content="A 2D soft-body physics engine for the browser: shape matching in an XPBD loop with continuous collision. Try the 31-demo sandbox and three games built on it." />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,800&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet" />
@@ -51,10 +51,12 @@
       .card { position: relative; display: flex; flex-direction: column; text-decoration: none; border: 2px solid var(--edge); border-radius: 22px; overflow: hidden; background: var(--face); color: var(--text); transition: transform .25s cubic-bezier(.3, 1.6, .5, 1), box-shadow .25s; box-shadow: 0 6px 0 var(--edge); animation: rise .7s both cubic-bezier(.2, .9, .3, 1); }
       .card:hover, .card:focus-visible { transform: translateY(-6px) rotate(var(--tilt)); box-shadow: 0 12px 0 var(--edge); outline: none; }
       .card:nth-child(1) { grid-column: span 12; --tilt: -0.3deg; flex-direction: row; }
-      .card:nth-child(2) { grid-column: span 6; --tilt: 0.6deg; animation-delay: .1s; }
-      .card:nth-child(3) { grid-column: span 6; --tilt: -0.6deg; animation-delay: .2s; }
+      .card:nth-child(2) { grid-column: span 4; --tilt: 0.6deg; animation-delay: .1s; }
+      .card:nth-child(3) { grid-column: span 4; --tilt: -0.6deg; animation-delay: .2s; }
+      .card:nth-child(4) { grid-column: span 4; --tilt: 0.5deg; animation-delay: .3s; }
       @keyframes rise { from { opacity: 0; transform: translateY(26px) scale(.98); } }
       .shot { flex: 1.5; min-height: 220px; background: var(--img) center / cover; border-bottom: 2px solid var(--edge); aspect-ratio: 16 / 9; }
+      .card:nth-child(n + 2) .shot { flex: none; }
       .card:nth-child(1) .shot { border-bottom: 0; border-right: 2px solid var(--edge); background-position: 62% 60%; aspect-ratio: auto; }
       .body { flex: 1; padding: 22px 24px 24px; display: flex; flex-direction: column; gap: 10px; }
       .kind { font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase; opacity: .7; }
@@ -67,6 +69,8 @@
       .sandbox { --face: #151a24; --edge: #6ea8ff; --text: #dfe6f3; --img: url(./shots/sandbox.jpg); }
       .gloop { --face: #fbf3e0; --edge: #3a2a2a; --text: #2b1d1f; --img: url(./shots/gloop.jpg); }
       .hazel { --face: #fff8ea; --edge: #4f8a4a; --text: #3d2f2a; --img: url(./shots/hazel.jpg); }
+      .jellopy { --face: #fff1d6; --edge: #ef5b4a; --text: #1d1226; --img: url(./shots/jellopy.jpg); }
+      .jellopy .shot { background-position: 30% 70%; }
 
       .facts { display: grid; grid-template-columns: repeat(4, 1fr); gap: 0; margin: clamp(36px, 6vw, 72px) 0 28px; border-top: 1px solid var(--line); border-left: 1px solid var(--line); background: #10131acc; }
       .facts div { padding: 18px 20px; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); color: var(--dim); font-size: 13px; }
@@ -90,7 +94,7 @@
         <div>
           <div class="tag">softbody2d · TypeScript · runs in the browser</div>
           <h1>Things that <em>squish.</em></h1>
-          <p class="lede">A 2D soft-body physics engine: <b>shape matching</b> inside an <b>XPBD</b> substep loop, with <b>continuous collision</b> so bodies never pass through each other. Below: a sandbox to poke at it, and two games built on it.</p>
+          <p class="lede">A 2D soft-body physics engine: <b>shape matching</b> inside an <b>XPBD</b> substep loop, with <b>continuous collision</b> so bodies never pass through each other. Below: a sandbox to poke at it, and three games built on it.</p>
         </div>
         <div class="blob" aria-hidden="true"></div>
       </header>
@@ -119,8 +123,17 @@
           <div class="body">
             <div class="kind">Game · 4 regions</div>
             <h2>Hazel</h2>
-            <p>A soft, jointed bunny on a long hop home. Collect carrots, learn to glide, thump and super-hop along the road.</p>
+            <p>A soft, jointed bunny on a long hop home. Collect carrots and learn to glide, thump and super-hop.</p>
             <div class="go"><span class="btn">Play →</span><span class="keys">arrows · touch buttons on phones</span></div>
+          </div>
+        </a>
+        <a class="card jellopy" href="./car.html">
+          <div class="shot" role="img" aria-label="Jellopy: a red truck with melons in the back driving into a stack of crates"></div>
+          <div class="body">
+            <div class="kind">Game · 12 roads + endless</div>
+            <h2>Jellopy</h2>
+            <p>A soft truck with a bed full of nervous melons. Three jobs on every road, and an open road that never ends.</p>
+            <div class="go"><span class="btn">Drive →</span><span class="keys">arrows · space to hop · pedals on phones</span></div>
           </div>
         </a>
       </section>
@@ -128,7 +141,7 @@
       <section class="facts">
         <div><strong>0</strong>overlaps allowed: an independent audit looks for them all through the test suite</div>
         <div><strong>31</strong>sandbox demos, from pyramids to dam breaks</div>
-        <div><strong>30 + 4</strong>game levels and regions, each finished by a bot in the test suite</div>
+        <div><strong>46</strong>game levels, regions and roads, each finished by a bot in the test suite</div>
         <div><strong>1</strong>runtime dependency: three.js, which draws the sandbox</div>
       </section>
 

@@ -7,6 +7,6 @@ export default defineConfig({
   build: {
     target: 'es2022',
     // four pages: the landing page, the sandbox (sandbox.html) and the two games built on the same engine
-    rollupOptions: { input: { home: 'index.html', main: 'sandbox.html', game: 'game.html', bunny: 'bunny.html' } },
+    rollupOptions: { input: { home: 'index.html', main: 'sandbox.html', game: 'game.html', bunny: 'bunny.html', car: 'car.html' } },
   },
 })

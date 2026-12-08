@@ -5,9 +5,10 @@ three.js on an orthographic camera in the XY plane. TypeScript, no physics
 dependencies.
 
 **Try it:** <https://spidersharma03.github.io/softbody2d/> has the
-[sandbox](https://spidersharma03.github.io/softbody2d/sandbox.html) and the two
-games, [Gloop](https://spidersharma03.github.io/softbody2d/game.html) and
-[Hazel](https://spidersharma03.github.io/softbody2d/bunny.html).
+[sandbox](https://spidersharma03.github.io/softbody2d/sandbox.html) and three
+games: [Gloop](https://spidersharma03.github.io/softbody2d/game.html),
+[Hazel](https://spidersharma03.github.io/softbody2d/bunny.html) and
+[Jellopy](https://spidersharma03.github.io/softbody2d/car.html).
 
 ```bash
 npm install
@@ -17,6 +18,7 @@ npm run stress   # explosion hunter: sweeps parameters, shapes, drags, piles
 npm run torture  # tries to force an overlap or a blow-up; audits every frame
 npm run levels   # builds and bot-plays every level of the game
 npm run bunny    # builds and bot-plays every region of the second game
+npm run car      # builds and bot-drives every stage of the third game
 npm run demos    # runs every sandbox demo under the overlap audit
 npm run build    # typecheck + production bundle
 npm run deploy   # build, then publish dist/ to the gh-pages branch
@@ -159,6 +161,31 @@ a hopping bot without it.
 Code is in `src/bunny/`: `Bunny.ts` the rig and gait, `Region.ts` the builders
 and rules, `regions.ts` the four regions, `Draw.ts` the renderer.
 
+## Jellopy — the third game
+
+`car.html` is a driving game: a soft truck on two soft wheels, a bed full of
+melons, twelve roads with three jobs each, and an endless road with a fuel
+gauge. `→` gas, `←` brake, `↑` `↓` lean in the air, `Space` hop, `R` retry. On a
+phone there are pedals on screen.
+
+- **The truck** is a chassis and two wheels in one collision group. Each hub is
+  tied to three points on the chassis by slightly springy links: two would let
+  the hub swing through the underside to its mirror image. Driving is a nudge
+  to the rim velocities, leaning is a nudge to everything's velocity about the
+  centre of mass, and the hop is a kick upward while the tyres over-inflate.
+- **The load** is loose soft bodies in the bed. They count while they are
+  inside it, seen from the truck. A little of the truck's velocity is fed to
+  them each frame, enough to ride out a clean landing and no more.
+- **Jobs** are ticked across runs: reach the flag, keep the melons, beat a
+  time, collect coins, stay in the air, land flips, knock things over.
+- **The open road** is laid ahead of the truck and removed behind it, rougher
+  with distance, with fuel cans further and further apart.
+
+`npm run car` builds every stage, drives each to the flag with a bot that has
+the same controls a person has, and audits every third frame for overlap.
+`SPEED=9` makes the bot drive carefully, which is how to check that a cargo job
+can be met. Code is in `src/car/`: `Car.ts`, `Stage.ts`, `stages.ts`, `Draw.ts`.
+
 ## Demos
 
 The sandbox (`sandbox.html`) opens on a list of 31 demos, in the spirit of the
@@ -214,7 +241,10 @@ the scheme is unconditionally stable — stiffness is decoupled from the timeste
 iteration counts, so changing the substep count changes accuracy, not feel.
 
 **β** blends in the linear-deformation goal `T = A·Aqq⁻¹` for squishier settling.
-`T` is normalised to unit determinant, so it stretches without inflating.
+`T` is used as fitted. The paper rescales it to unit determinant to keep the rest
+area; this engine does not (see Stability, item 2), and leaves area to the area
+constraint. Once a fit has lost about half its area the linear share fades out
+and the rigid goal takes over, so a crushed body is asked for its shape back.
 
 **Clusters.** One global cluster makes a body resist bending almost completely.
 Setting a cluster size tiles the rest shape with overlapping square regions that
@@ -349,10 +379,19 @@ Sources of explosion that were found and fixed, each with a regression test:
    magnitude further than their neighbours and dragged a leg through the body,
    with no collision involved. Mass is now clamped to a bounded spread and
    rescaled, so total mass is unchanged.
-2. **The linear-deformation goal.** Normalising `T` to unit determinant does *not*
-   bound it: the singular values become √k and 1/√k for condition number k, so a
-   body crushed to 1% of its height produced a goal stretching 10x. The goal
-   transform's singular values are now clamped via a closed-form 2×2 SVD.
+2. **The linear-deformation goal.** Normalising `T` to unit determinant turned the
+   goal into a lever. Squeeze a body a little across its thin axis and the
+   rescaled goal lengthens the long axis by the aspect ratio times as much, in
+   one substep. With the area constraint inflating bodies to `pressure` at the
+   same time the two fed each other: a plank lying on the floor shrank to two
+   thirds of its length on its own, and threw itself across the room when a ball
+   landed on it (the Catapult demo gained 500× its energy). Clamping the
+   singular values, the first fix, bounded the damage without removing the
+   cause. The goal is now the least-squares fit itself, which is a projection of
+   where the particles already are and cannot add energy. One setting is not
+   fully covered: with β at 100% **and** area stiffness at exactly 0 a body has
+   nothing elastic in it until it is half crushed, and a heavy impact can still
+   come back with a few times the energy it went in with before it settles.
 3. **The mouse grab teleported.** An unbounded position jump becomes Δx/h of
    velocity. Now capped to a fraction of the CFL step.
 4. **No structural constraint independent of α.** Shape matching is the only
@@ -420,6 +459,7 @@ src/ui/         control panel
 src/demos/      the sandbox's demo scenes and the host that runs them
 src/game/       Gloop: levels, player controller, canvas renderer
 src/bunny/      Hazel: the jointed bunny, regions, canvas renderer
+src/car/        Jellopy: the truck, stages, canvas renderer
 src/test/       headless solver checks
 ```
 

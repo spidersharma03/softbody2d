@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <title>Jellopy — a wobbly haul</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Bungee&family=Figtree:wght@500;700;900&display=swap" rel="stylesheet" />
+    <style>
+      :root {
+        --ink: #1d1226; --cream: #fff1d6; --paper: #fff8ea; --tomato: #ef5b4a; --gold: #ffc93c; --teal: #19a7ce; --leaf: #58b368;
+        --display: 'Bungee', 'Arial Black', sans-serif; --body: 'Figtree', system-ui, sans-serif;
+      }
+      * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+      html, body { margin: 0; height: 100%; overflow: hidden; background: var(--ink); color: var(--ink); font-family: var(--body); font-weight: 700; touch-action: none; user-select: none; -webkit-user-select: none; }
+      canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+      button { font: inherit; color: inherit; cursor: pointer; }
+      kbd { font: 700 11px var(--body); padding: 1px 6px; border-radius: 5px; background: #0002; margin-left: 6px; }
+
+      /* ---- signs: the one shape everything is made of */
+      .sign { background: var(--cream); border: 3px solid var(--ink); border-radius: 14px; box-shadow: 0 5px 0 var(--ink); }
+      .btn { background: var(--cream); border: 3px solid var(--ink); border-radius: 999px; box-shadow: 0 4px 0 var(--ink); padding: 8px 16px; font-weight: 900; font-size: 14px; transition: transform .08s, box-shadow .08s; }
+      .btn:hover { transform: translateY(-1px); box-shadow: 0 5px 0 var(--ink); }
+      .btn:active { transform: translateY(3px); box-shadow: 0 1px 0 var(--ink); }
+      .btn .short { display: none; }
+      .btn.go { background: var(--tomato); color: var(--cream); font-family: var(--display); font-size: 17px; padding: 11px 24px; }
+
+      /* ---- heads-up display */
+      #hud { position: fixed; inset: 0; pointer-events: none; padding: max(12px, env(safe-area-inset-top)) max(14px, env(safe-area-inset-right)) 0 max(14px, env(safe-area-inset-left)); display: none; }
+      body.play #hud { display: block; }
+      #hud > * { pointer-events: auto; }
+      #h-left { position: absolute; left: max(14px, env(safe-area-inset-left)); top: max(12px, env(safe-area-inset-top)); display: flex; gap: 8px; align-items: center; }
+      #h-name { padding: 6px 14px; font-family: var(--display); font-size: 15px; }
+      #h-name small { font: 900 12px var(--body); opacity: .6; margin-right: 8px; }
+      #h-time { padding: 6px 14px; font-family: var(--display); font-size: 15px; min-width: 86px; text-align: center; font-variant-numeric: tabular-nums; }
+      #h-right { position: absolute; right: max(14px, env(safe-area-inset-right)); top: max(12px, env(safe-area-inset-top)); display: flex; gap: 8px; }
+      #tasks { position: absolute; left: 50%; top: max(12px, env(safe-area-inset-top)); transform: translateX(-50%); display: flex; gap: 8px; }
+      .task { display: flex; align-items: center; gap: 8px; padding: 6px 12px 6px 8px; font-size: 13px; white-space: nowrap; transition: background .25s, transform .25s; }
+      .task .star { width: 22px; height: 22px; flex: none; }
+      .task .star path { fill: #d9c9a6; stroke: var(--ink); stroke-width: 2.4; stroke-linejoin: round; transition: fill .2s; }
+      .task b { font-family: var(--display); font-weight: 400; font-size: 12px; opacity: .75; }
+      .task.done { background: #fff6b8; animation: tick .45s cubic-bezier(.3, 1.8, .5, 1); }
+      .task.done .star path { fill: var(--gold); }
+      .task.gone { opacity: .45; }
+      .task.gone b { color: var(--tomato); opacity: 1; }
+      @keyframes tick { 0% { transform: scale(1); } 40% { transform: scale(1.14) rotate(-2deg); } 100% { transform: scale(1); } }
+      #fuel { position: absolute; left: 50%; top: calc(max(12px, env(safe-area-inset-top)) + 46px); transform: translateX(-50%); width: min(340px, 60vw); height: 22px; padding: 0; overflow: hidden; display: none; border-radius: 999px; }
+      #fuel i { display: block; height: 100%; width: 100%; background: linear-gradient(90deg, var(--tomato), var(--gold) 45%, var(--leaf)); transform-origin: left; }
+      #fuel span { position: absolute; inset: 0; display: grid; place-items: center; font: 400 11px var(--display); letter-spacing: .08em; }
+      #fuel.low { animation: low .5s steps(2) infinite; }
+      @keyframes low { 50% { background: var(--tomato); } }
+      body.endless #fuel { display: block; }
+
+      /* ---- the card at the start of a run */
+      #brief { position: fixed; left: 50%; bottom: 4vh; transform: translateX(-50%); padding: 14px 22px; text-align: center; display: none; pointer-events: none; animation: rise .35s both; }
+      body.ready #brief { display: block; }
+      #brief h3 { margin: 0 0 2px; font: 400 19px var(--display); }
+      #brief p { margin: 0; font-size: 14px; opacity: .75; }
+      #brief .keys { margin-top: 8px; font-size: 13px; }
+      @keyframes rise { from { opacity: 0; transform: translate(-50%, 14px); } }
+
+      /* ---- touch pedals */
+      #touch { position: fixed; inset: auto 0 0 0; padding: 0 max(14px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left)); display: none; justify-content: space-between; align-items: flex-end; pointer-events: none; }
+      body.play.touch #touch { display: flex; }
+      #touch .pad { display: flex; gap: 10px; align-items: flex-end; pointer-events: auto; }
+      #touch button { width: 72px; height: 72px; border-radius: 22px; background: #fff1d6d9; border: 3px solid var(--ink); box-shadow: 0 5px 0 var(--ink); font: 400 12px var(--display); display: grid; place-items: center; line-height: 1.1; }
+      #touch button.on { transform: translateY(4px); box-shadow: 0 1px 0 var(--ink); background: var(--gold); }
+      #touch #t-gas { width: 92px; height: 92px; background: #ef5b4ae6; color: var(--cream); font-size: 15px; }
+      #touch #t-hop { height: 58px; }
+
+      /* ---- overlays */
+      .overlay { position: fixed; inset: 0; display: none; overflow-y: auto; }
+      body.menu #menu, body.result #result { display: block; }
+      #menu { background: linear-gradient(#1d1226e0, #1d1226b0 40%, #1d1226e8); padding: clamp(18px, 4vw, 44px) clamp(14px, 4vw, 48px) 40px; }
+      .wrap { max-width: 1020px; margin: 0 auto; }
+      header.top { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; flex-wrap: wrap; margin-bottom: clamp(16px, 3vw, 30px); }
+      h1 { font: 400 clamp(46px, 10vw, 104px)/0.86 var(--display); margin: 0; color: var(--gold); letter-spacing: -0.01em; text-shadow: 0 5px 0 var(--tomato), 0 10px 0 #0006; transform: rotate(-2deg); transform-origin: left bottom; }
+      .tagline { color: var(--cream); font-size: 15px; margin: 18px 0 0; max-width: 46ch; opacity: .9; }
+      #total { padding: 10px 18px; font: 400 20px var(--display); display: flex; align-items: center; gap: 10px; transform: rotate(2deg); }
+      #total svg { width: 26px; height: 26px; }
+      #total svg path { fill: var(--gold); stroke: var(--ink); stroke-width: 2.2; stroke-linejoin: round; }
+
+      #road { display: grid; grid-template-columns: 1.15fr 1fr; gap: 0; margin-bottom: 18px; overflow: hidden; text-align: left; width: 100%; padding: 0; background: var(--ink); color: var(--cream); border-color: var(--gold); box-shadow: 0 6px 0 var(--gold); transition: transform .12s; }
+      #road:hover { transform: translateY(-3px); }
+      #road .pic { background: linear-gradient(#2b2a6f, #c9486f 55%, #ffb072); min-height: 132px; position: relative; overflow: hidden; }
+      #road .pic::before { content: ''; position: absolute; left: -5%; right: -5%; bottom: -30px; height: 90px; background: #63284f; border-radius: 50% 60% 0 0 / 100% 80% 0 0; box-shadow: 120px 20px 0 10px #2c1233; }
+      #road .pic::after { content: ''; position: absolute; right: 16%; top: 22%; width: 74px; aspect-ratio: 1; border-radius: 50%; background: #ffd98a; box-shadow: 0 0 0 16px #ffd98a33; }
+      #road .txt { padding: 18px 22px; display: flex; flex-direction: column; gap: 6px; justify-content: center; }
+      #road h2 { margin: 0; font: 400 clamp(22px, 3.4vw, 32px) var(--display); color: var(--gold); }
+      #road p { margin: 0; font-size: 14px; opacity: .85; font-weight: 500; }
+      #road .best { font: 400 15px var(--display); margin-top: 4px; }
+
+      #grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(214px, 1fr)); gap: 14px; }
+      .plate { text-align: left; padding: 12px 14px 12px; display: flex; flex-direction: column; gap: 5px; position: relative; transition: transform .12s, box-shadow .12s; animation: drop .45s both cubic-bezier(.3, 1.5, .5, 1); }
+      .plate:hover:not(.locked) { transform: translateY(-3px) rotate(-.6deg); box-shadow: 0 8px 0 var(--ink); }
+      .plate .no { font: 400 30px/1 var(--display); color: var(--tomato); }
+      .plate h3 { margin: 0; font: 400 15px var(--display); }
+      .plate p { margin: 0; font-size: 12.5px; font-weight: 500; opacity: .72; min-height: 2.4em; }
+      .plate .row { display: flex; justify-content: space-between; align-items: center; margin-top: 4px; }
+      .plate .stars { display: flex; gap: 2px; }
+      .plate .stars svg { width: 22px; height: 22px; }
+      .plate .stars path { fill: #d9c9a6; stroke: var(--ink); stroke-width: 2.4; stroke-linejoin: round; }
+      .plate .stars .on path { fill: var(--gold); }
+      .plate .time { font: 400 12px var(--display); opacity: .7; }
+      .plate.locked { background: #cfc3ad; opacity: .55; cursor: default; }
+      .plate.locked .no::after { content: ' ·locked'; font: 900 11px var(--body); color: var(--ink); opacity: .7; letter-spacing: .04em; text-transform: uppercase; }
+      .plate.sel { outline: 4px solid var(--gold); outline-offset: 3px; }
+      @keyframes drop { from { opacity: 0; transform: translateY(-16px) rotate(2deg); } }
+      .foot { margin-top: 22px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px; color: var(--cream); font-size: 13px; font-weight: 500; opacity: .85; }
+      .foot a { color: var(--gold); }
+
+      #result { background: #1d122699; display: none; place-items: center; padding: 16px; }
+      body.result #result { display: grid; }
+      #card { width: min(440px, 100%); padding: 22px 24px 20px; text-align: center; animation: card .4s cubic-bezier(.3, 1.5, .5, 1) both; }
+      @keyframes card { from { opacity: 0; transform: translateY(26px) scale(.94) rotate(-2deg); } }
+      #r-kicker { font: 900 12px var(--body); letter-spacing: .14em; text-transform: uppercase; opacity: .6; }
+      #r-title { margin: 2px 0 10px; font: 400 30px/1.05 var(--display); }
+      #card.fail #r-title { color: var(--tomato); }
+      #r-stars { display: flex; justify-content: center; gap: 6px; margin: 4px 0 12px; }
+      #r-stars svg { width: 58px; height: 58px; }
+      #r-stars svg:nth-child(2) { transform: translateY(-9px) scale(1.14); }
+      #r-stars path { fill: #d9c9a6; stroke: var(--ink); stroke-width: 2; stroke-linejoin: round; }
+      #r-stars .on path { fill: var(--gold); }
+      #r-stars .on { animation: star .5s cubic-bezier(.3, 2, .5, 1) both; }
+      @keyframes star { from { transform: scale(0) rotate(-60deg); } }
+      #r-stars svg.on:nth-child(2) { animation-name: star2; }
+      @keyframes star2 { from { transform: translateY(-9px) scale(0) rotate(-60deg); } to { transform: translateY(-9px) scale(1.14); } }
+      #r-tasks { list-style: none; margin: 0 0 12px; padding: 0; text-align: left; display: grid; gap: 6px; }
+      #r-tasks li { display: flex; justify-content: space-between; gap: 10px; padding: 7px 12px; border-radius: 10px; background: #0000000d; font-size: 14px; }
+      #r-tasks li.ok { background: #fff6b8; }
+      #r-tasks li.new::after { content: 'new'; font: 400 10px var(--display); color: var(--tomato); margin-left: 6px; }
+      #r-tasks li span:last-child { font-family: var(--display); font-weight: 400; font-size: 12px; opacity: .8; }
+      #r-line { font-size: 14px; margin-bottom: 14px; min-height: 1.2em; }
+      #r-line b { font-family: var(--display); font-weight: 400; }
+      #r-buttons { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
+
+      @media (max-width: 760px) {
+        #tasks { top: calc(max(12px, env(safe-area-inset-top)) + 44px); left: max(14px, env(safe-area-inset-left)); transform: none; flex-direction: column; gap: 5px; }
+        .task { padding: 4px 10px 4px 6px; font-size: 12px; }
+        .task .star { width: 18px; height: 18px; }
+        #fuel { top: auto; bottom: calc(max(16px, env(safe-area-inset-bottom)) + 112px); }
+        #road { grid-template-columns: 1fr; }
+        #road .pic { min-height: 84px; }
+        kbd { display: none; }
+        #h-name small { display: none; }
+      }
+      @media (max-width: 960px), (max-height: 460px) {
+        #h-right .btn { padding: 6px 12px; font-size: 16px; min-width: 42px; }
+        #h-right .long, #h-right kbd { display: none; }
+        #h-right .short { display: inline; }
+        #h-name { max-width: 34vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        #h-time { min-width: 0; }
+      }
+      @media (max-height: 460px) {
+        #tasks { top: max(12px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); flex-direction: row; }
+        .task span { display: none; }
+        #touch button { width: 62px; height: 62px; }
+        #touch #t-gas { width: 78px; height: 78px; }
+      }
+    </style>
+  </head>
+  <body class="menu">
+    <canvas id="view"></canvas>
+
+    <div id="hud">
+      <div id="h-left"><div class="sign" id="h-name"></div><div class="sign" id="h-time">0.0</div></div>
+      <div id="tasks"></div>
+      <div class="sign" id="fuel"><i id="fuel-bar"></i><span>fuel</span></div>
+      <div id="h-right">
+        <button class="btn" id="b-retry" aria-label="retry"><span class="long">retry</span><span class="short">↻</span><kbd>R</kbd></button>
+        <button class="btn" id="b-menu" aria-label="stages"><span class="long">stages</span><span class="short">☰</span><kbd>Esc</kbd></button>
+        <button class="btn" id="b-sound" aria-label="sound"><span class="long" id="b-sound-text">sound on</span><span class="short" id="b-sound-icon">♪</span></button>
+      </div>
+    </div>
+
+    <div class="sign" id="brief">
+      <h3 id="brief-name"></h3>
+      <p id="brief-blurb"></p>
+      <div class="keys" id="brief-keys"></div>
+    </div>
+
+    <div id="touch">
+      <div class="pad"><button id="t-back">lean<br />back</button><button id="t-fwd">lean<br />fwd</button></div>
+      <div class="pad"><button id="t-brake">brake</button><div style="display: flex; flex-direction: column; gap: 10px; align-items: flex-end"><button id="t-hop" style="width: 92px">hop</button><button id="t-gas">gas</button></div></div>
+    </div>
+
+    <div class="overlay" id="menu">
+      <div class="wrap">
+        <header class="top">
+          <div>
+            <h1>Jellopy</h1>
+            <p class="tagline">A soft truck, a bed full of nervous melons, and three jobs on every road. Every wobble is real physics.</p>
+          </div>
+          <div class="sign" id="total"><svg viewBox="0 0 24 24"><path d="M12 2.5l2.9 6.1 6.6.9-4.8 4.6 1.2 6.6L12 17.5l-5.9 3.2 1.2-6.6-4.8-4.6 6.6-.9z" /></svg><span id="total-n">0 / 36</span></div>
+        </header>
+        <button class="sign" id="road">
+          <div class="pic"></div>
+          <div class="txt"><h2>Open Road</h2><p>No flag. The fuel runs down, cans fill it up, and the road gets worse the further you go.</p><div class="best" id="road-best">Best: —</div></div>
+        </button>
+        <div id="grid"></div>
+        <div class="foot"><span><a href="./">← all games</a> · <a href="./sandbox.html">physics sandbox</a></span><span>→ gas · ← brake · ↑ ↓ lean in the air · Space hop · R retry</span></div>
+      </div>
+    </div>
+
+    <div class="overlay" id="result">
+      <div class="sign" id="card">
+        <div id="r-kicker"></div>
+        <h2 id="r-title"></h2>
+        <div id="r-stars"></div>
+        <ul id="r-tasks"></ul>
+        <div id="r-line"></div>
+        <div id="r-buttons">
+          <button class="btn" id="r-menu">stages</button>
+          <button class="btn" id="r-retry">again<kbd>R</kbd></button>
+          <button class="btn go" id="r-next">Next<kbd>Enter</kbd></button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/car/main.ts"></script>
+  </body>
+</html>
