@@ -113,7 +113,8 @@ const KITCHEN: LevelSpec[] = [
     name: 'Wrecking Ball',
     hint: 'That button looks important',
     start: [2, 0.8],
-    goal: { x: 21.5, y: 1.0, r: 1.1 },
+    // a wide goal: the top crate can come to rest right on it, and standing on that crate counts
+    goal: { x: 21.5, y: 1.0, r: 1.8 },
     build(b) {
       const anchor = b.wall(11.5, 12.9, 12.5, 13.5)
       const ball = b.heavy(4.0, 7.9, 1.0)
@@ -153,7 +154,8 @@ const KITCHEN: LevelSpec[] = [
       b.wall(0, 0, 8, 2.5)
       b.wall(16, 0, 24, 2.5)
       b.spikes(8, 16)
-      b.mover(8.2, 2.1, 11.8, 2.5, 4.0, 0, 1.4, { rest: 1.6 })
+      // nearly flush with both ledges: the little one is soft enough to sag into a wider gap and jam
+      b.mover(8.06, 2.1, 11.94, 2.5, 4.0, 0, 1.4, { rest: 1.6 })
       b.baby(4.6, 3.0)
       b.star(6, 5.2)
       b.star(12, 5.4)

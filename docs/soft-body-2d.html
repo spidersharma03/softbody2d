@@ -477,7 +477,7 @@ xᵢ += α · (gᵢ − xᵢ)</pre>
 
 <p>A purely rigid goal is sometimes too strict. A blob settling under its own weight should be allowed to <em>stay</em> a little squashed rather than fighting all the way back to a perfect circle. So we blend the rigid goal with a second one that permits stretching and shearing — a full linear transform rather than just a rotation.</p>
 
-<p>Left alone, that linear goal would let a body inflate or collapse without limit, since nothing stops it scaling up. The fix is to rescale the transform so it has unit determinant: in 2D, determinant is area, so forcing it to 1 means the goal can stretch and shear all it likes but can never change how much space it takes up.</p>
+<p>The paper this comes from rescales that transform to unit determinant, so the goal always has the rest area. This engine did the same for a long time, and it turned out to be a lever: squeeze a long thin body a little across its thickness and the rescaled goal lengthens it by many times as much, at once. So the transform is now used exactly as fitted. It describes where the particles already are, which means it can never ask them to go anywhere new, and keeping the area is left to the area constraint in the next section. Only when a body has lost about half its area does the goal turn back toward the rest shape.</p>
 
 <div class="callout hint">
   <span class="tag">Reading the dials together</span>

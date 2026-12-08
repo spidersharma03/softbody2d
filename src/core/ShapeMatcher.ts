@@ -65,15 +65,19 @@ export function makeCluster(idx: ArrayLike<number>, rest: ArrayLike<number>, mas
   return { idx: ids, q, totalMass: total, invAqq }
 }
 
-/**
- * The most a goal transform may stretch the rest shape along any axis. Beyond
- * this the goal stops chasing an extreme deformation, which is exactly when it
- * would otherwise become a launcher.
- */
-export const MAX_GOAL_STRETCH = 2
-
 /** scratch for the goal transform, row-major [m00, m01, m10, m11] */
 const T = new Float64Array(4)
+
+/** Kept for callers that bound a transform themselves; the goal no longer needs it. */
+export const MAX_GOAL_STRETCH = 2
+
+/**
+ * Below this fraction of its rest area a cluster's fit counts as crushed, and
+ * its goal starts turning from "follow the deformation" to "be the rest shape".
+ * Chosen by sweep: lower and bodies with the area constraint switched off sit
+ * collapsed; higher and the takeover is abrupt enough to bounce them.
+ */
+export const FLAT_FIT = 0.55
 
 /**
  * Clamp the singular values of a 2×2 matrix into [1/limit, limit].
@@ -123,7 +127,7 @@ export function clampStretch(m: Float64Array, limit: number): void {
  * Match one cluster against the current positions and accumulate goal positions.
  *
  * @param beta blend toward the linear-deformation goal (0 = pure rotation/rigid,
- *             1 = full linear transform, area-normalised so it cannot inflate).
+ *             1 = the least-squares linear fit of the current shape).
  * @param goal  accumulator, flat xy, += weighted goal
  * @param goalW accumulator, += weight (a particle in several clusters averages them)
  * @param scale size of the goal shape relative to the rest shape — below 1 while
@@ -191,26 +195,38 @@ export function matchCluster(
     let t10 = a10 * i00 + a11 * i10
     let t11 = a10 * i01 + a11 * i11
 
-    // Normalise to unit determinant so the linear goal preserves area. A negative
-    // determinant means the best fit is a reflection; that goal would turn the
-    // body inside out, so fall back to the pure rotation instead.
-    const det = t00 * t11 - t01 * t10
-    if (det > 1e-12 && Number.isFinite(det)) {
-      const s = 1 / Math.sqrt(det)
-      T[0] = t00 * s; T[1] = t01 * s; T[2] = t10 * s; T[3] = t11 * s
-
-      // Unit determinant alone does NOT bound the transform. After normalising,
-      // the singular values are √k and 1/√k where k is the condition number of
-      // the fit, so a body crushed to 1% of its height produces a goal that
-      // stretches by 10x, and one crushed to 0.05% by 45x. Shape matching then
-      // hurls the particles outward and the body explodes. Clamping the singular
-      // values bounds how far the goal can ever pull, in every direction at once.
-      clampStretch(T, MAX_GOAL_STRETCH)
-
-      g00 = beta * T[0] + (1 - beta) * co
-      g01 = beta * T[1] + (1 - beta) * -si
-      g10 = beta * T[2] + (1 - beta) * si
-      g11 = beta * T[3] + (1 - beta) * co
+    // The linear goal is the least-squares fit itself, with no correction to its
+    // area. Being a projection of where the particles already are, it cannot ask
+    // any of them to move further than the body has actually been deformed, so
+    // it cannot add energy.
+    //
+    // Müller's paper rescales the fit to unit determinant so that the goal keeps
+    // the rest area. That makes the goal a lever: squeeze a body a little across
+    // its thin axis and the rescaled goal lengthens the long axis by the aspect
+    // ratio times as much, in one substep, at any speed. With the area
+    // constraint inflating bodies to `pressure` at the same time the two fed
+    // each other: a plank lying on the floor shrank to two thirds of its length
+    // and stored enough strain to throw itself across the room when something
+    // landed on it. Restoring the area by raising only the squashed axis was
+    // tried and launches bent planks the same way. Area is the area
+    // constraint's job; it does it locally and with a bounded step.
+    //
+    // `t` is measured against the size the body should be now, so a body still
+    // growing into place is fitted as it is and scaled once, below.
+    const inv = 1 / scale
+    T[0] = t00 * inv; T[1] = t01 * inv; T[2] = t10 * inv; T[3] = t11 * inv
+    const det = T[0] * T[3] - T[1] * T[2]
+    if (Number.isFinite(det)) {
+      // A fit that has lost half its area is a body being crushed, and one with
+      // a negative determinant is a body turned inside out. Following either
+      // would hold the body there, so the linear part fades out and the rigid
+      // goal takes over. The fade is continuous: no small change of the
+      // particles flips the goal.
+      const k = det >= FLAT_FIT ? beta : det <= 0 ? 0 : beta * (det / FLAT_FIT)
+      g00 = k * T[0] + (1 - k) * co
+      g01 = k * T[1] + (1 - k) * -si
+      g10 = k * T[2] + (1 - k) * si
+      g11 = k * T[3] + (1 - k) * co
     }
   }
 

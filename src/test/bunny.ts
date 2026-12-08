@@ -48,7 +48,9 @@ const BOTS: Phase[][] = [
   // 2 Willow River — across the water, up the terraces, and one long glide
   [bumble(82.6), to(83.6, RUN), glide(RUN), bumble(105.5)],
   // 3 Whispering Woods — thump the wall down, then on through
-  [to(16.8), settle(17.4), thump(), wait(20), bumble(108.2)],
+  // (the way through yields only about as many carrots as the burrow asks for, and which
+  // ones a hop happens to reach is a matter of luck, so the bot doubles back for a second pass)
+  [to(16.8), settle(17.4), thump(), wait(20), bumble(108.2), bumble(84, -1), bumble(108.2)],
   // 4 Windy Hilltop — a super hop up the first cliff, the updraft over the chasm, another hop to the top
   [to(12), settle(12.7), superHop(), bumble(38.6), to(39.6, RUN), glide(R), bumble(62), settle(64.8), superHop(), bumble(102)],
 ]

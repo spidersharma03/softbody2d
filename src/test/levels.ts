@@ -131,7 +131,7 @@ BOTS.push(
   [runTo(5.5), until(s => glassLeft(s) === 0, steer(5.5)), until(s => s.lv.locks[0].open, R), wait(70), park(22.9)],
   // 20 The Big Machine
   [
-    bumble(9.3), until(s => s.grounded && s.y > 5.4 && s.t > 20, steer(11.9)),
+    runTo(2.0), hopOver(1, 10), until(s => s.x > 9.0, s => ({ move: s.vx > 4 ? 0 : 1 })), until(s => s.grounded && s.y > 5.4 && s.t > 20, steer(11.9)),
     until(s => s.cx(s.dyn('crate')) > 15.0, R), leap(1, 4), until(s => s.y > 10.3, steer(18)), park(22.1),
   ],
 )
