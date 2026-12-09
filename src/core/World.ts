@@ -611,28 +611,41 @@ export class World {
       }
     }
 
-    // Sweep along x instead of trying every body against every other. A pair can
-    // only matter if the x-extents of the two motions, each grown by its budget
-    // and half the margin, overlap — which is exactly the x half of the box test
-    // in `pairContacts`, so nothing that test would let through is skipped here.
-    if (this.sweepLo.length < nb) {
-      this.sweepLo = new Float64Array(nb * 2)
-      this.sweepHi = new Float64Array(nb * 2)
-      this.sweepOrder = new Int32Array(nb * 2)
+    // Sweep along one axis instead of trying every body against every other,
+    // and check the other axis before keeping a pair. A pair can only matter if
+    // the extents of the two motions, each grown by its budget and half the
+    // margin, overlap on both axes — which is the box test in `pairContacts`,
+    // so nothing that test would let through is skipped here.
+    if (this.sweepLo.length < nb * 2) {
+      this.sweepLo = new Float64Array(nb * 4)
+      this.sweepHi = new Float64Array(nb * 4)
     }
-    const lo = this.sweepLo, hi = this.sweepHi, order = this.sweepOrder
+    if (this.sweepOrder.length !== nb * 2) {
+      // one order per axis, kept from search to search: it barely changes
+      this.sweepOrder = new Int32Array(nb * 2)
+      for (let bi = 0; bi < nb; bi++) this.sweepOrder[bi] = this.sweepOrder[nb + bi] = bi
+    }
+    // The sweep runs along the axis the bodies are more spread out on (a tall
+    // heap is swept bottom to top), with the other axis as the second check.
+    let sumX = 0, sumY = 0, sqX = 0, sqY = 0
     for (let bi = 0; bi < nb; bi++) {
       // (a hair extra, so rounding here can never be stricter than the test it stands in for)
       const grow = this.bodyR[bi] + margin * 0.5 + 1e-9
-      lo[bi] = bodyBox[bi * 4] - grow
-      hi[bi] = bodyBox[bi * 4 + 2] + grow
-      order[bi] = bi
+      this.sweepLo[bi * 2] = bodyBox[bi * 4] - grow
+      this.sweepLo[bi * 2 + 1] = bodyBox[bi * 4 + 1] - grow
+      this.sweepHi[bi * 2] = bodyBox[bi * 4 + 2] + grow
+      this.sweepHi[bi * 2 + 1] = bodyBox[bi * 4 + 3] + grow
+      const cx = bodyBox[bi * 4] + bodyBox[bi * 4 + 2], cy = bodyBox[bi * 4 + 1] + bodyBox[bi * 4 + 3]
+      sumX += cx; sumY += cy; sqX += cx * cx; sqY += cy * cy
     }
-    // insertion sort: the order barely changes from one substep to the next
+    const axis = sqY - (sumY * sumY) / nb > sqX - (sumX * sumX) / nb ? 1 : 0
+    const other = 1 - axis
+    const lo = this.sweepLo, hi = this.sweepHi
+    const order = this.sweepOrder.subarray(axis * nb, axis * nb + nb)
     for (let i = 1; i < nb; i++) {
-      const b = order[i], key = lo[b]
+      const b = order[i], key = lo[b * 2 + axis]
       let j = i - 1
-      while (j >= 0 && lo[order[j]] > key) { order[j + 1] = order[j]; j-- }
+      while (j >= 0 && lo[order[j] * 2 + axis] > key) { order[j + 1] = order[j]; j-- }
       order[j + 1] = b
     }
     // Collect the pairs, then visit them in the order the plain double loop
@@ -654,10 +667,12 @@ export class World {
       const A = this.bodies[bi]
       // (a fixed body cannot fold into itself: nothing in it moves)
       if (selfOn && !A.selfTangled && !A.isStatic && !this.selfClear[bi]) push(bi * nb + bi)
-      const reach = hi[bi]
+      const reach = hi[bi * 2 + axis]
+      const lo2 = lo[bi * 2 + other], hi2 = hi[bi * 2 + other]
       for (let j = i + 1; j < nb; j++) {
         const bj = order[j]
-        if (lo[bj] > reach) break
+        if (lo[bj * 2 + axis] > reach) break
+        if (lo[bj * 2 + other] > hi2 || hi[bj * 2 + other] < lo2) continue
         const B = this.bodies[bj]
         // two fixed bodies have nothing to solve; filtered pairs are not pairs at all
         if (A.isStatic && B.isStatic) continue
