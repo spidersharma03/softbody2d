@@ -12,6 +12,8 @@ import { ParticlePool } from './ParticlePool'
 import { matchCluster } from './ShapeMatcher'
 import type { SoftBody } from './SoftBody'
 
+import { BoxGrid } from './BoxGrid'
+
 export interface WorldParams {
   gravity: number
   substeps: number
@@ -97,6 +99,74 @@ export interface Grab {
  * particle may move further in a substep than its body's displacement budget,
  * so velocity — which is derived as Δx/h — is bounded by construction.
  */
+/**
+ * Where a step's time goes, in milliseconds, summed over every step taken while
+ * it is attached to `World.profile`. Nothing is measured unless one is attached.
+ */
+export interface Profile {
+  steps: number
+  /** applying gravity and moving every particle forward */
+  predict: number
+  /** shape matching */
+  match: number
+  /** joints, pulleys, stretch limits, area, the grab */
+  constraints: number
+  /** contact search: boxes around every body and edge, and the sweep that pairs bodies up */
+  broad: number
+  /** contact search: particles of one body against the edges of another */
+  pairs: number
+  /** contact search: particles of a body against its own edges */
+  self: number
+  /** contact search: particles against the world's walls */
+  walls: number
+  /** holding particles to their budget and solving contact positions */
+  solve: number
+  /** checking the substep's result and repairing it where it is not safe */
+  check: number
+  /** velocities from positions, restitution and friction */
+  velocity: number
+  /** body pairs handed to the particle-edge test (a body against itself counts as one) */
+  bodyPairs: number
+  /** particle-edge pairs that passed the body-level culling and had their boxes compared */
+  tests: number
+  /** contacts generated, summed over substeps */
+  found: number
+  /** bodies proven clear of themselves without a search, summed over substeps */
+  selfSkipped: number
+}
+
+export function newProfile(): Profile {
+  return { steps: 0, predict: 0, match: 0, constraints: 0, broad: 0, pairs: 0, self: 0, walls: 0, solve: 0, check: 0, velocity: 0, bodyPairs: 0, tests: 0, found: 0, selfSkipped: 0 }
+}
+
+/** Fill in `selfClearance` and `restFit` for a body: both depend only on its rest shape. */
+function measureSelfClearance(b: SoftBody): void {
+  const R = b.rest, n = b.n, o = b.outline
+  let cx = 0, cy = 0
+  for (let i = 0; i < n; i++) { cx += R[i * 2]; cy += R[i * 2 + 1] }
+  cx /= n; cy /= n
+  let xx = 0, xy = 0, yy = 0
+  for (let i = 0; i < n; i++) {
+    const rx = R[i * 2] - cx, ry = R[i * 2 + 1] - cy
+    xx += rx * rx; xy += rx * ry; yy += ry * ry
+  }
+  const det = xx * yy - xy * xy
+  b.restFit[0] = cx; b.restFit[1] = cy
+  // a shape with no spread in some direction has no affine fit worth the name
+  if (!(det > 1e-12 * (xx + yy) * (xx + yy)) || !Number.isFinite(det)) { b.selfClearance = 0; return }
+  b.restFit[2] = yy / det; b.restFit[3] = -xy / det; b.restFit[4] = xx / det
+  let least = Infinity
+  for (let e = 0; e < o.length; e++) {
+    const a = o[e], c = o[(e + 1) % o.length]
+    for (let i = 0; i < n; i++) {
+      if (i === a || i === c) continue
+      const d = pointSegment(R[i * 2], R[i * 2 + 1], R[a * 2], R[a * 2 + 1], R[c * 2], R[c * 2 + 1])
+      if (d < least) least = d
+    }
+  }
+  b.selfClearance = Number.isFinite(least) ? least : 0
+}
+
 export class World {
   /** Gauss-Seidel sweeps over the contacts per solver iteration. */
   static readonly CONTACT_SWEEPS = 3
@@ -113,9 +183,15 @@ export class World {
 
   /**
    * A body may move this much further in a substep than its velocity alone
-   * would carry it, as a fraction of the mean boundary edge. The allowance is
-   * what lets a resting body respond to a push; the cap is what stops a bad
-   * correction from becoming a launch.
+   * would carry it, as a fraction of the mean length of ITS OWN boundary edges.
+   * The allowance is what lets a resting body respond to a push; the cap is what
+   * stops a bad correction from becoming a launch.
+   *
+   * It is the body's own edge, not the world's average, because the contact
+   * search has to reach as far as the budget does: measured against a road's
+   * long edges, a small crate was given room to move half its own width per
+   * substep, and so was searched against itself, and everything near it, out to
+   * that distance. A fixed body gets no allowance at all: it cannot be pushed.
    */
   static readonly DISPLACEMENT_SLACK = 0.2
   /**
@@ -125,6 +201,13 @@ export class World {
    * about a quarter more contact work.
    */
   static readonly DISPLACEMENT_GAIN = 1
+  /**
+   * A body with at least this many outline edges is searched through a grid
+   * over them. Below it, the plain loop over the edges is quicker than building one.
+   */
+  static readonly GRID_EDGES = 24
+  /** ...and one with at least this many particles through a grid over those. */
+  static readonly GRID_PARTICLES = 64
 
   /**
    * How fast a body's pressure follows the setting, in multiples of rest area
@@ -139,6 +222,8 @@ export class World {
   static readonly GROWTH_RATE = 1.5
 
   readonly bodies: SoftBody[] = []
+  /** attach a `newProfile()` to have every step's time accounted for; null costs nothing */
+  profile: Profile | null = null
 
   /** every particle in the world, contiguously — bodies hold views into this */
   readonly particles = new ParticlePool()
@@ -205,11 +290,20 @@ export class World {
   /** furthest any particle of the body is from `prev` at `mid` — in the world, and relative to the body's own drift */
   private bodyFar = new Float64Array(0)
   private bodyFarRel = new Float64Array(0)
+  /** 1 where this substep's search has proven a body clear of itself */
+  private selfClear = new Uint8Array(0)
+  /** mean rest length of each body's outline edges */
+  private bodyEdge = new Float64Array(0)
   private bodyDrift = new Float64Array(0)
   private edgeBoxSelf = new Float64Array(0)
   private bodyBox = new Float64Array(0)
   private edgeBox = new Float64Array(0)
   private edgePick = new Int32Array(0)
+  /** One grid over the edge boxes of each body with enough edges to need one: [body * 2] against others, [body * 2 + 1] against itself. */
+  private grids: (BoxGrid | undefined)[] = []
+  private searchId = 0
+  private particleGrids: (BoxGrid | undefined)[] = []
+  private pathBox = new Float64Array(0)
   private disp = new Float64Array(0)
   private parent = new Int32Array(0)
   private groupMin = new Float64Array(0)
@@ -368,6 +462,8 @@ export class World {
     this.bodyR = new Float64Array(nb)
     this.bodyFar = new Float64Array(nb)
     this.bodyFarRel = new Float64Array(nb)
+    this.selfClear = new Uint8Array(nb)
+    this.bodyEdge = new Float64Array(nb)
     this.bodyDrift = new Float64Array(nb * 2)
     this.edgeBoxSelf = new Float64Array(edges * 4)
     this.bodyBox = new Float64Array(nb * 4)
@@ -382,7 +478,9 @@ export class World {
     for (let bi = 0; bi < nb; bi++) {
       const b = this.bodies[bi]
       const o = b.outline
+      if (b.selfClearance < 0) measureSelfClearance(b)
       this.edgeStart[bi] = k
+      const before = lengthSum
       for (let i = 0; i < o.length; i++) {
         const a = o[i], c = o[(i + 1) % o.length]
         this.edgeA[k] = b.base + a
@@ -390,6 +488,7 @@ export class World {
         lengthSum += Math.hypot(b.rest[a * 2] - b.rest[c * 2], b.rest[a * 2 + 1] - b.rest[c * 2 + 1])
         k++
       }
+      this.bodyEdge[bi] = o.length > 0 ? Math.max(0.02, (lengthSum - before) / o.length) : 1
       for (let t = 0; t < b.tris.length; t += 3) {
         const a = b.tris[t] * 2, c = b.tris[t + 1] * 2, d = b.tris[t + 2] * 2
         extentSum += Math.max(
@@ -443,6 +542,9 @@ export class World {
     const bodyBox = this.bodyBox
     const edgeBox = this.edgeBox
     const edgeBoxSelf = this.edgeBoxSelf
+    const prof = this.profile
+    let clock = prof ? performance.now() : 0
+    this.searchId++
 
     for (let bi = 0; bi < nb; bi++) {
       const b = this.bodies[bi]
@@ -471,7 +573,9 @@ export class World {
       this.bodyDrift[bi * 2] = mx
       this.bodyDrift[bi * 2 + 1] = my
 
-      const withSelf = selfOn && !b.selfTangled
+      // (a fixed body cannot fold into itself: nothing in it moves)
+      let withSelf = selfOn && !b.selfTangled && !b.isStatic
+      this.selfClear[bi] = 0
       if (withSelf) {
         let rel = 0
         for (let g = g0; g < g1; g += 2) {
@@ -480,6 +584,11 @@ export class World {
           if (d2 > rel) rel = d2
         }
         this.bodyFarRel[bi] = Math.sqrt(rel)
+        if (this.provenClear(b, from, 2 * (this.bodyFarRel[bi] + this.bodyR[bi]) + margin)) {
+          this.selfClear[bi] = 1
+          withSelf = false
+          if (prof) prof.selfSkipped++
+        }
       }
 
       const R = this.bodyR[bi]
@@ -544,7 +653,7 @@ export class World {
       const bi = order[i]
       const A = this.bodies[bi]
       // (a fixed body cannot fold into itself: nothing in it moves)
-      if (selfOn && !A.selfTangled && !A.isStatic) push(bi * nb + bi)
+      if (selfOn && !A.selfTangled && !A.isStatic && !this.selfClear[bi]) push(bi * nb + bi)
       const reach = hi[bi]
       for (let j = i + 1; j < nb; j++) {
         const bj = order[j]
@@ -558,11 +667,78 @@ export class World {
       }
     }
     const sorted = pairs.subarray(0, count).sort()
+    if (!prof) {
+      for (let k = 0; k < count; k++) {
+        const key = sorted[k]
+        const bi = Math.floor(key / nb)
+        this.pairContacts(bi, key - bi * nb, from, mid, margin)
+      }
+      return
+    }
+    let now = performance.now()
+    prof.broad += now - clock
+    clock = now
+    prof.bodyPairs += count
+    const before = this.contactCount
     for (let k = 0; k < count; k++) {
       const key = sorted[k]
-      const bi = Math.floor(key / nb)
-      this.pairContacts(bi, key - bi * nb, from, mid, margin)
+      const bi = Math.floor(key / nb), bj = key - bi * nb
+      this.pairContacts(bi, bj, from, mid, margin)
+      now = performance.now()
+      if (bi === bj) prof.self += now - clock
+      else prof.pairs += now - clock
+      clock = now
     }
+    prof.found += this.contactCount - before
+  }
+
+  /**
+   * Is every particle of `b` certainly further than `reach` from every outline
+   * edge of `b` it is not an end of? If so, searching the body against itself
+   * would find nothing, and can be skipped without changing the result.
+   *
+   * The proof needs no pair. Fit one affine map to the body: positions ≈ F·rest + t.
+   * An affine map takes segments to segments and shrinks no distance by more than
+   * its smallest stretch, so under the fit alone every particle-edge distance is
+   * at least that stretch times the rest shape's clearance. The real particles
+   * sit within `e` of the fitted ones, which can bring a particle and an edge
+   * closer by 2e at most. What is left is a floor under every distance in the
+   * body; if the floor is above `reach`, the body is clear.
+   *
+   * Two passes over the particles, against particles × edges for the search. It
+   * succeeds for a body that is stretched, squashed, sheared or turned as a
+   * whole, and gives up (correctly) on one that is bending.
+   */
+  private provenClear(b: SoftBody, from: Float64Array, reach: number): boolean {
+    const D = b.selfClearance
+    if (!(D > reach)) return false
+    const R = b.rest, n = b.n, g0 = b.base * 2
+    const cx = b.restFit[0], cy = b.restFit[1]
+    let sx = 0, sy = 0, a00 = 0, a01 = 0, a10 = 0, a11 = 0
+    for (let i = 0; i < n; i++) {
+      const x = from[g0 + i * 2], y = from[g0 + i * 2 + 1]
+      const rx = R[i * 2] - cx, ry = R[i * 2 + 1] - cy
+      sx += x; sy += y
+      a00 += x * rx; a01 += x * ry
+      a10 += y * rx; a11 += y * ry
+    }
+    sx /= n; sy /= n
+    const i00 = b.restFit[2], i01 = b.restFit[3], i11 = b.restFit[4]
+    const f00 = a00 * i00 + a01 * i01, f01 = a00 * i01 + a01 * i11
+    const f10 = a10 * i00 + a11 * i01, f11 = a10 * i01 + a11 * i11
+    // the smaller singular value of F
+    const stretch = Math.abs(Math.hypot(f00 + f11, f10 - f01) - Math.hypot(f00 - f11, f01 + f10)) / 2
+    // how far a particle may sit from its fitted place before the floor reaches `reach` (with a hair to spare for rounding)
+    const room = (stretch * D - reach * (1 + 1e-9) - 1e-12) / 2
+    if (!(room > 0)) return false
+    const room2 = room * room
+    for (let i = 0; i < n; i++) {
+      const rx = R[i * 2] - cx, ry = R[i * 2 + 1] - cy
+      const dx = from[g0 + i * 2] - sx - f00 * rx - f01 * ry
+      const dy = from[g0 + i * 2 + 1] - sy - f10 * rx - f11 * ry
+      if (!(dx * dx + dy * dy < room2)) return false
+    }
+    return true
   }
 
   /** Contacts between the particles of body `bi` and the outline edges of body `bj`. */
@@ -586,9 +762,23 @@ export class World {
     const driftX = same ? this.bodyDrift[bi * 2] : 0
     const driftY = same ? this.bodyDrift[bi * 2 + 1] : 0
 
+    // A body with many edges is searched through a grid over their boxes
+    // instead of edge by edge. The grid applies the same box test and hands the
+    // edges back in the same order, so the contacts come out identical.
+    const e0 = this.edgeStart[bj], e1 = this.edgeStart[bj + 1]
+    const grid = e1 - e0 >= World.GRID_EDGES ? this.edgeGrid(bj, same, boxes) : null
+    let list = this.edgePick
     let picked = 0
+    // one grid query per particle, rather than every particle against the picked edges
+    let each = false
+    // the box around the picked edges: a particle whose path misses it can meet none of them
+    let ux0 = Infinity, uy0 = Infinity, ux1 = -Infinity, uy1 = -Infinity
     if (same) {
-      for (let e = this.edgeStart[bj], e1 = this.edgeStart[bj + 1]; e < e1; e++) this.edgePick[picked++] = e
+      if (grid) each = true
+      else {
+        for (let e = e0; e < e1; e++) list[picked++] = e
+        ux0 = uy0 = -Infinity; ux1 = uy1 = Infinity
+      }
     } else {
       // Only B's edges that reach A's box can pair with any of A's particles.
       const ax0 = bodyBox[bi * 4] - padV, ay0 = bodyBox[bi * 4 + 1] - padV
@@ -596,16 +786,46 @@ export class World {
       const rB = this.bodyR[bj]
       if (bodyBox[bj * 4] - rB > ax1 || bodyBox[bj * 4 + 2] + rB < ax0 ||
           bodyBox[bj * 4 + 1] - rB > ay1 || bodyBox[bj * 4 + 3] + rB < ay0) return
-      for (let e = this.edgeStart[bj], e1 = this.edgeStart[bj + 1]; e < e1; e++) {
-        if (edgeBox[e * 4] > ax1 || edgeBox[e * 4 + 2] < ax0 ||
-            edgeBox[e * 4 + 1] > ay1 || edgeBox[e * 4 + 3] < ay0) continue
-        this.edgePick[picked++] = e
+      if (grid) {
+        picked = grid.query(ax0, ay0, ax1, ay1)
+        list = grid.out
+        // (a particle's box lies inside A's, so asking per particle finds no edge this did not)
+        if (picked >= World.GRID_EDGES) each = true
+      } else {
+        for (let e = e0; e < e1; e++) {
+          if (edgeBox[e * 4] > ax1 || edgeBox[e * 4 + 2] < ax0 ||
+              edgeBox[e * 4 + 1] > ay1 || edgeBox[e * 4 + 3] < ay0) continue
+          list[picked++] = e
+        }
+      }
+      if (picked === 0) return
+      if (!each) {
+        for (let q = 0; q < picked; q++) {
+          const e = list[q]
+          if (edgeBox[e * 4] < ux0) ux0 = edgeBox[e * 4]
+          if (edgeBox[e * 4 + 1] < uy0) uy0 = edgeBox[e * 4 + 1]
+          if (edgeBox[e * 4 + 2] > ux1) ux1 = edgeBox[e * 4 + 2]
+          if (edgeBox[e * 4 + 3] > uy1) uy1 = edgeBox[e * 4 + 3]
+        }
       }
     }
-    if (picked === 0) return
+    let tests = 0
 
-    for (let i = 0; i < A.n; i++) {
-      const gp = A.base + i
+    // Likewise for a body with many particles against a few edges: ask a grid
+    // over its particles' path boxes which of them reach the picked edges.
+    let some: Int32Array | null = null
+    let count = A.n
+    if (!same && !each && A.n >= World.GRID_PARTICLES) {
+      const pg = this.particleGrid(bi, from, mid, padV)
+      if (pg) {
+        count = pg.query(ux0, uy0, ux1, uy1)
+        some = pg.out
+      }
+    }
+
+    for (let k = 0; k < count; k++) {
+      const gp = some ? some[k] : A.base + k
+      const i = gp - A.base
       const px = from[gp * 2], py = from[gp * 2 + 1]
       const qx = mid[gp * 2] - driftX, qy = mid[gp * 2 + 1] - driftY
       // the box this particle's path lies in
@@ -613,10 +833,16 @@ export class World {
       const loy = (py < qy ? py : qy) - padV, hiy = (py > qy ? py : qy) + padV
       const wp = W[gp]
 
+      if (each) {
+        picked = grid!.query(lox, loy, hix, hiy)
+        list = grid!.out
+      } else if (hix < ux0 || lox > ux1 || hiy < uy0 || loy > uy1) continue
+      tests += picked
+
       for (let q = 0; q < picked; q++) {
-        const e = this.edgePick[q]
-        if (hix < boxes[e * 4] || lox > boxes[e * 4 + 2] ||
-            hiy < boxes[e * 4 + 1] || loy > boxes[e * 4 + 3]) continue
+        const e = list[q]
+        if (!each && (hix < boxes[e * 4] || lox > boxes[e * 4 + 2] ||
+            hiy < boxes[e * 4 + 1] || loy > boxes[e * 4 + 3])) continue
         const ga = this.edgeA[e], gb = this.edgeB[e]
         if (same && (gp === ga || gp === gb)) continue
         // Nothing in this pair can move: there is nothing to solve or to check.
@@ -672,7 +898,39 @@ export class World {
           (V[gp * 2 + 1] - V[ga * 2 + 1] * u - V[gb * 2 + 1] * t0) * c.n0y
       }
     }
+    if (this.profile) this.profile.tests += tests
+  }
 
+  /** The grid over body `bj`'s edge boxes for this search, built the first time it is asked for. */
+  private edgeGrid(bj: number, self: boolean, boxes: Float64Array): BoxGrid | null {
+    const k = bj * 2 + (self ? 1 : 0)
+    const grid = this.grids[k] ?? (this.grids[k] = new BoxGrid())
+    if (grid.builtFor !== this.searchId) {
+      grid.builtFor = this.searchId
+      grid.build(boxes, this.edgeStart[bj], this.edgeStart[bj + 1])
+    }
+    return grid.ok ? grid : null
+  }
+
+  /** The grid over the path boxes of body `bi`'s particles for this search, built the first time it is asked for. */
+  private particleGrid(bi: number, from: Float64Array, mid: Float64Array, pad: number): BoxGrid | null {
+    const grid = this.particleGrids[bi] ?? (this.particleGrids[bi] = new BoxGrid())
+    if (grid.builtFor !== this.searchId) {
+      grid.builtFor = this.searchId
+      const A = this.bodies[bi]
+      if (this.pathBox.length < this.particles.count * 4) this.pathBox = new Float64Array(this.particles.count * 4)
+      const box = this.pathBox
+      for (let gp = A.base, end = A.base + A.n; gp < end; gp++) {
+        const px = from[gp * 2], py = from[gp * 2 + 1], qx = mid[gp * 2], qy = mid[gp * 2 + 1]
+        // exactly the box `pairContacts` gives the particle
+        box[gp * 4] = (px < qx ? px : qx) - pad
+        box[gp * 4 + 1] = (py < qy ? py : qy) - pad
+        box[gp * 4 + 2] = (px > qx ? px : qx) + pad
+        box[gp * 4 + 3] = (py > qy ? py : qy) + pad
+      }
+      grid.build(box, A.base, A.base + A.n)
+    }
+    return grid.ok ? grid : null
   }
 
   /** Wall contacts for every particle that could reach a wall this substep. */
@@ -748,6 +1006,8 @@ export class World {
     const M = this.mid
     for (let bi = 0; bi < this.bodies.length; bi++) {
       const b = this.bodies[bi]
+      // (nothing moves a fixed body's particles, so there is nothing to hold back)
+      if (b.isStatic) continue
       const R = this.bodyR[bi]
       const R2 = R * R
       for (let g = b.base * 2, end = (b.base + b.n) * 2; g < end; g += 2) {
@@ -1282,6 +1542,17 @@ export class World {
     const stats = this.stats
     stats.clamped = stats.limited = stats.hard = stats.truncated = stats.rejected = 0
 
+    const prof = this.profile
+    let clock = prof ? performance.now() : 0
+    type Phase = 'predict' | 'match' | 'constraints' | 'broad' | 'walls' | 'solve' | 'check' | 'velocity'
+    /** Charge the time since the last call to `phase`; null restarts the clock without charging anyone. */
+    const lap = (phase: Phase | null): void => {
+      const now = performance.now()
+      if (phase) prof![phase] += now - clock
+      clock = now
+    }
+    if (prof) prof.steps++
+
     if (this.topologyDirty) this.rebuildTopology()
     this.updateSelfTangle()
     this.absorbEdits()
@@ -1307,7 +1578,6 @@ export class World {
 
     const maxSpeed = this.cell / h
     const cflStep = this.cell
-    const slack = this.scale * World.DISPLACEMENT_SLACK
     const invH = 1 / h
 
     for (let s = 0; s < substeps; s++) {
@@ -1339,6 +1609,8 @@ export class World {
         }
       }
 
+      if (prof) lap('predict')
+
       // XPBD multipliers accumulate within a substep and start fresh in the next.
       this.distance.reset()
       this.pulleys.reset()
@@ -1346,6 +1618,7 @@ export class World {
 
       for (let it = 0; it < iterations; it++) {
         this.shapeMatch(projections)
+        if (prof) lap('match')
         // Structural constraints come after shape matching, so a joint is not
         // immediately torn apart by each body pulling toward its own rest pose.
         this.distance.solve(this.particles, h, cflStep * World.CONSTRAINT_BUDGET)
@@ -1360,6 +1633,7 @@ export class World {
           solveArea(b.x, b.invMass, b.outline, b.restArea * b.growth * b.growth, p.areaStiffness, b.pressure)
         }
         this.solveGrab(cflStep * World.GRAB_BUDGET)
+        if (prof) lap('constraints')
 
         if (it === 0) {
           // The first pass has shown where each body actually wants to go this
@@ -1393,16 +1667,21 @@ export class World {
               if (d2 > far) far = d2
             }
             far = Math.sqrt(far)
-            this.bodyR[bi] = World.DISPLACEMENT_GAIN * (far < cflStep ? far : cflStep) + slack
+            // A fixed or driven body goes exactly where it was sent: nothing can push it off its path.
+            this.bodyR[bi] = b.isStatic ? 0 : World.DISPLACEMENT_GAIN * (far < cflStep ? far : cflStep) + this.bodyEdge[bi] * World.DISPLACEMENT_SLACK
           }
+          if (prof) lap('broad')
           this.findContacts(Q, M, margin)
+          if (prof) lap(null)
           this.findWallContacts(Q)
+          if (prof) lap('walls')
         }
         this.limitDisplacement(false)
         // Contacts last: they must win over shape matching.
         for (let k = 0; k < World.CONTACT_SWEEPS; k++) {
           solveContactPositions(X, W, this.contactPool, this.contactCount, this.scale, (k & 1) === 1, 0, false, k === 0)
         }
+        if (prof) lap('solve')
       }
       this.clampToBounds()
       this.limitDisplacement(true)
@@ -1421,6 +1700,7 @@ export class World {
       }
       // Already proven safe by the last check: nothing to cut back.
       if (!proven && this.truncate()) stats.truncated++
+      if (prof) lap('check')
 
       for (let g = 0; g < total; g++) {
         if (W[g] === 0) continue
@@ -1440,6 +1720,7 @@ export class World {
       }
 
       solveContactVelocities(V, W, this.contactPool, this.contactCount, p.restitution, p.friction, h, p.wallFriction ?? p.friction)
+      if (prof) lap('velocity')
     }
 
     // What the step produced is the new checked state.

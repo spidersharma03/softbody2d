@@ -95,6 +95,16 @@ export class SoftBody {
   selfTangled = false
 
   /**
+   * How close any particle of the rest shape comes to an outline edge it is not
+   * an end of; −1 until the world has worked it out, 0 if the shape has no usable
+   * answer. With `restFit` it lets the world prove, without looking at a single
+   * pair, that a body which has not deformed much is not touching itself.
+   */
+  selfClearance = -1
+  /** centre of the rest particles (x, y), then the inverse of their spread (xx, xy, yy) */
+  readonly restFit = new Float64Array(5)
+
+  /**
    * Current pressure — the body's area target as a multiple of rest area. It
    * follows the world's `pressure` setting at a limited rate instead of jumping
    * to it. A body is built at its rest area; asked to be 8% larger in a single
